@@ -1,4 +1,4 @@
-//! World-space HUD for the battle: player stats, resolve pips, coins, pile
+//! World-space HUD for the battle: player stats, resolve pips, hand and pile
 //! counts, attack/end-turn buttons, contextual hints and the battle log.
 
 use bevy::{prelude::*, sprite::Anchor};
@@ -11,8 +11,9 @@ use super::{
     shapes::Shapes,
     style::*,
 };
-use crate::rules::battle::{
-    Action, BattleState, HUMAN, OPPONENT, Pending, PlayerIdx, STARTING_RESOLVE, opponent_of,
+use crate::rules::{
+    battle::{Action, HUMAN, OPPONENT, PlayerIdx, STARTING_RESOLVE},
+    run::ENCOUNTERS,
 };
 
 pub(super) fn plugin(app: &mut App) {
@@ -28,10 +29,11 @@ pub(super) fn plugin(app: &mut App) {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum HudText {
     Name(PlayerIdx),
-    Coins(PlayerIdx),
+    Hand(PlayerIdx),
     Deck(PlayerIdx),
     Discard(PlayerIdx),
     Turn,
+    Round,
     Hint,
     Log,
 }
@@ -91,28 +93,13 @@ fn spawn_hud(mut commands: Commands, shapes: Res<Shapes>, run: Res<super::Run>) 
                 scoped.clone(),
             ));
         }
-        commands.spawn((
-            shapes.circle(16.0, GOLD),
-            Transform::from_xyz(512.0, y - 46.0, 940.0),
-            scoped.clone(),
-        ));
-        commands.spawn((
-            text2d(
-                "$",
-                9.0,
-                INK,
-                Anchor::CENTER,
-                Vec3::new(512.0, y - 46.0, 941.0),
-            ),
-            scoped.clone(),
-        ));
         text(
             &mut commands,
-            HudText::Coins(p),
-            11.0,
-            GOLD,
+            HudText::Hand(p),
+            9.0,
+            PAPER.with_alpha(0.8),
             Anchor::CENTER_LEFT,
-            Vec2::new(526.0, y - 46.0),
+            Vec2::new(505.0, y - 44.0),
         );
 
         let label_dy = if p == HUMAN { 60.0 } else { -60.0 };
@@ -143,11 +130,19 @@ fn spawn_hud(mut commands: Commands, shapes: Res<Shapes>, run: Res<super::Run>) 
     );
     text(
         &mut commands,
+        HudText::Round,
+        9.0,
+        GOLD,
+        Anchor::CENTER_LEFT,
+        Vec2::new(-628.0, 335.0),
+    );
+    text(
+        &mut commands,
         HudText::Hint,
         8.5,
         GOLD,
-        Anchor::CENTER,
-        Vec2::new(-20.0, -128.0),
+        Anchor::CENTER_LEFT,
+        Vec2::new(-130.0, -128.0),
     );
     text(
         &mut commands,
@@ -157,16 +152,6 @@ fn spawn_hud(mut commands: Commands, shapes: Res<Shapes>, run: Res<super::Run>) 
         Anchor::TOP_LEFT,
         Vec2::new(-628.0, 102.0),
     );
-    commands.spawn((
-        text2d(
-            "MARKET  -  click to buy  -  drop a card here to pitch it for 1 coin",
-            7.0,
-            PAPER.with_alpha(0.6),
-            Anchor::CENTER,
-            Vec3::new(230.0, -6.0, 940.0),
-        ),
-        scoped.clone(),
-    ));
 
     let end = spawn_button(
         &mut commands,
@@ -198,20 +183,31 @@ fn set_text(text: &mut Text2d, value: String) {
     }
 }
 
-fn update_texts(battle: Res<Battle>, mut texts: Query<(&HudText, &mut Text2d)>) {
+fn update_texts(
+    battle: Res<Battle>,
+    run: Res<super::Run>,
+    mut texts: Query<(&HudText, &mut Text2d)>,
+) {
     let state = &battle.state;
     for (kind, mut text) in &mut texts {
         let value = match *kind {
             HudText::Name(p) => state.players[p].name.to_uppercase(),
-            HudText::Coins(p) => {
+            HudText::Hand(p) => {
                 let me = &state.players[p];
-                if me.banked_coins > 0 {
-                    format!("{}  (+{} banked)", me.coins, me.banked_coins)
+                let mut s = format!("Hand {}", me.hand.len());
+                if me.damage_bonus > 0 {
+                    s.push_str(&format!("   +{} dmg", me.damage_bonus));
+                }
+                s
+            }
+            HudText::Deck(p) => {
+                let n = state.players[p].deck.len();
+                if n <= 5 {
+                    format!("Deck {n}  LOW!")
                 } else {
-                    me.coins.to_string()
+                    format!("Deck {n}")
                 }
             }
-            HudText::Deck(p) => format!("Deck {}", state.players[p].deck.len()),
             HudText::Discard(p) => format!("Discard {}", state.players[p].discard.len()),
             HudText::Turn => {
                 let who = if state.current == HUMAN {
@@ -221,6 +217,16 @@ fn update_texts(battle: Res<Battle>, mut texts: Query<(&HudText, &mut Text2d)>) 
                 };
                 format!("Turn {}\n{who}", state.turn)
             }
+            HudText::Round => match run.state.encounter() {
+                Some(enc) => format!(
+                    "{}  {} of {}  -  {}",
+                    if enc.is_boss() { "BOSS" } else { "ROUND" },
+                    run.state.floor + 1,
+                    ENCOUNTERS.len(),
+                    enc.name
+                ),
+                None => String::new(),
+            },
             HudText::Hint => hint(&battle),
             HudText::Log => {
                 let start = state.log.len().saturating_sub(LOG_LINES);
@@ -237,7 +243,7 @@ fn hint(battle: &Battle) -> String {
     if state.winner.is_some() {
         return String::new();
     }
-    if state.pending == Some(Pending::Promote(HUMAN)) {
+    if state.promoting() == Some(HUMAN) {
         return "Your active was knocked out! Click a benched creature.".into();
     }
     if state.actor() != Some(HUMAN) {
@@ -255,11 +261,14 @@ fn hint(battle: &Battle) -> String {
     if state.turn == 1 {
         return "The first player can't attack on turn 1.".into();
     }
-    if (0..2).any(|index| state.validate(Action::Attack { index }).is_ok()) {
-        return "Attacking ends your turn. Pitch leftovers first!".into();
+    if me.active.as_ref().is_some_and(|a| a.stunned) {
+        return "Your active is stunned: it can't attack this turn. Retreat or switch?".into();
     }
-    if !me.hand.is_empty() {
-        return "Unused cards are discarded at end of turn: pitch them.".into();
+    if (0..2).any(|index| state.validate(Action::Attack { index }).is_ok()) {
+        return "Attacking ends your turn. Play your other cards first.".into();
+    }
+    if me.deck.len() <= 3 {
+        return "Careful: you lose if you can't draw at the start of your turn.".into();
     }
     String::new()
 }
@@ -270,35 +279,25 @@ fn update_buttons(
     mut labels: Query<&mut Text2d, With<ButtonLabel>>,
 ) {
     let state = &battle.state;
-    let my_turn = state.actor() == Some(HUMAN) && state.pending.is_none();
+    let my_turn = state.actor() == Some(HUMAN) && state.promoting().is_none();
     let attacks = state.players[HUMAN]
         .active
         .as_ref()
         .and_then(|a| state.card(a.top()).def().creature())
         .map(|c| c.attacks);
-    let defender = state.players[opponent_of(HUMAN)]
-        .active
-        .as_ref()
-        .and_then(|d| state.card(d.top()).def().creature());
 
     for (mut button, children, mut vis) in &mut buttons {
         let (label, enabled, visible) = match button.action {
             ButtonAction::EndTurn => ("End Turn".to_string(), my_turn, true),
             ButtonAction::Attack(i) => match attacks.and_then(|a| a.get(i)) {
                 Some(atk) => {
-                    let element = state.players[HUMAN]
-                        .active
-                        .as_ref()
-                        .and_then(|a| state.card(a.top()).def().creature())
-                        .map(|c| c.element)
-                        .expect("has attacks");
-                    let (dmg, weak, _) = BattleState::compute_damage(atk.damage, element, defender);
-                    let dmg = if atk.damage == 0 {
+                    let preview = state.attack_preview(HUMAN, i).expect("has attacks");
+                    let dmg = if preview.damage == 0 && atk.damage == 0 {
                         String::new()
-                    } else if weak {
-                        format!("  {dmg}!")
+                    } else if preview.weak {
+                        format!("  {}!", preview.damage)
                     } else {
-                        format!("  {dmg}")
+                        format!("  {}", preview.damage)
                     };
                     let enabled = my_turn && state.validate(Action::Attack { index: i }).is_ok();
                     (format!("{}{dmg}", atk.name), enabled, true)

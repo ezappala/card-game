@@ -9,11 +9,13 @@ mod backdrop;
 pub(crate) mod board;
 mod buttons;
 mod card_view;
+mod gauntlet;
 mod hud;
 mod input;
 mod layout;
-mod reward;
+mod library;
 mod shapes;
+mod shelf;
 mod style;
 
 use bevy::{camera::ScalingMode, prelude::*};
@@ -22,7 +24,7 @@ use crate::{
     AppSystems, PausableSystems,
     asset_tracking::LoadResource,
     audio::music,
-    rules::{card::CardId, run::RunState},
+    rules::{battle::WinReason, run::RunState},
     screens::Screen,
 };
 
@@ -54,7 +56,9 @@ pub(super) fn plugin(app: &mut App) {
         layout::plugin,
         board::plugin,
         hud::plugin,
-        reward::plugin,
+        library::plugin,
+        shelf::plugin,
+        gauntlet::plugin,
     ));
 
     app.add_systems(PostStartup, configure_camera);
@@ -77,25 +81,26 @@ enum TableSet {
     Visuals,
 }
 
-/// Where we are within a run. Only exists during [`Screen::Gameplay`].
+/// Where we are within a gauntlet. Only exists during [`Screen::Gameplay`].
 #[derive(SubStates, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[source(Screen = Screen::Gameplay)]
 enum RunPhase {
+    /// Picking the deck to play the gauntlet with.
     #[default]
+    ChooseDeck,
+    /// Previewing the next opponent.
+    Interlude,
     Battle,
-    Reward,
     Victory,
     Defeat,
 }
 
-/// The current run.
+/// The current gauntlet. Exists from choosing a deck until leaving gameplay.
 #[derive(Resource)]
 struct Run {
     state: RunState,
-    /// Cards offered after the last victory.
-    reward: Vec<CardId>,
-    /// Cards bought during the last battle.
-    last_bought: Vec<CardId>,
+    /// How the last battle was lost, for the defeat screen.
+    loss: Option<WinReason>,
 }
 
 #[derive(Resource, Asset, Clone, Reflect)]
@@ -133,11 +138,6 @@ fn configure_camera(mut projections: Query<&mut Projection, With<Camera2d>>) {
 }
 
 fn start_run(mut commands: Commands, assets: Res<GameAssets>) {
-    commands.insert_resource(Run {
-        state: RunState::new(rand::random()),
-        reward: Vec::new(),
-        last_bought: Vec::new(),
-    });
     commands.spawn_scene(bsn! {
         #GameplayMusic
         DespawnOnExit<Screen>(Screen::Gameplay)

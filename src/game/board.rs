@@ -15,8 +15,8 @@ use super::{
     card_view::{CardParts, CardView, spawn_card},
     input::{CardEvents, PointerState},
     layout::{
-        self, ACTIVE_SCALE, BENCH_SCALE, MARKET_DECK_POS, active_pos, bench_pos, click_action,
-        deck_pos, discard_pos, drop_action, market_pos, slot_at,
+        ACTIVE_SCALE, BENCH_SCALE, active_pos, bench_pos, click_action, deck_pos, discard_pos,
+        drop_action, slot_at,
     },
     shapes::Shapes,
     style::*,
@@ -26,8 +26,8 @@ use crate::{
     rules::{
         ai,
         battle::{
-            Action, BENCH_SIZE, BattleState, CardUid, Event, HUMAN, MARKET_SIZE, OPPONENT, Pending,
-            PlayerIdx, Slot, opponent_of,
+            Action, BENCH_SIZE, BattleState, CardUid, Event, HUMAN, OPPONENT, PlayerIdx, Slot,
+            Status, WinReason, opponent_of,
         },
     },
 };
@@ -53,7 +53,6 @@ pub(super) fn plugin(app: &mut App) {
 /// Seconds the AI waits after each kind of action, so the player can follow.
 fn ai_delay(action: Action) -> f32 {
     match action {
-        Action::Pitch { .. } => 0.3,
         Action::Attack { .. } => 1.4,
         Action::EndTurn => 0.9,
         _ => 0.65,
@@ -99,7 +98,7 @@ fn start_battle(mut commands: Commands, mut run: ResMut<Run>, shapes: Res<Shapes
         let owner = [HUMAN, OPPONENT]
             .into_iter()
             .find(|&p| owns(&state, p, uid));
-        let origin = owner.map_or(MARKET_DECK_POS, deck_pos);
+        let origin = owner.map_or(Vec2::ZERO, deck_pos);
         let e = spawn_card(
             &mut commands,
             &shapes,
@@ -151,11 +150,6 @@ fn spawn_table_markings(commands: &mut Commands, shapes: &Shapes) {
         mark(deck_pos(p), CARD_SIZE * 0.7 + 8.0, 0.15);
         mark(discard_pos(p), CARD_SIZE * 0.7 + 8.0, 0.15);
     }
-    let market = layout::market_rect();
-    mark(market.center(), market.size(), 0.12);
-    for i in 0..MARKET_SIZE {
-        mark(market_pos(i), CARD_SIZE * layout::MARKET_SCALE + 6.0, 0.12);
-    }
 }
 
 fn handle_card_events(
@@ -173,16 +167,14 @@ fn handle_card_events(
             continue;
         };
         let state = &battle.state;
-        let action = if let Some(slot) = state.market.row.iter().position(|&c| c == Some(uid)) {
-            Some(Action::Buy { slot })
-        } else if state.players[HUMAN].hand.contains(&uid) {
+        let action = if state.players[HUMAN].hand.contains(&uid) {
             let a = click_action(state, uid);
             if a.is_none() {
-                toasts.push("Drag it onto a target, or onto the market to pitch it.".into());
+                toasts.push("Drag it onto a target.".into());
             }
             a
         } else if let Some(Slot::Bench(bench)) = state.players[HUMAN].slot_of(uid)
-            && state.pending == Some(Pending::Promote(HUMAN))
+            && state.promoting() == Some(HUMAN)
         {
             Some(Action::Promote { bench })
         } else {
@@ -202,7 +194,7 @@ fn handle_card_events(
             drop_action(state, uid, point)
         } else if let Some(Slot::Bench(bench)) = state.players[HUMAN].slot_of(uid) {
             (slot_at(state, HUMAN, point) == Some(Slot::Active)).then(|| {
-                if state.pending == Some(Pending::Promote(HUMAN)) {
+                if state.promoting() == Some(HUMAN) {
                     Action::Promote { bench }
                 } else {
                     Action::Retreat { bench }
@@ -306,16 +298,14 @@ fn finish_battle(
     }
     battle.end_timer = f32::NEG_INFINITY;
     if winner == HUMAN {
-        let bought = battle.state.players[HUMAN].bought.clone();
-        run.state.record_victory(&bought);
-        run.last_bought = bought;
+        run.state.record_victory();
         if run.state.is_complete() {
             next.set(RunPhase::Victory);
         } else {
-            run.reward = run.state.reward_choices();
-            next.set(RunPhase::Reward);
+            next.set(RunPhase::Interlude);
         }
     } else {
+        run.loss = battle.state.win_reason;
         next.set(RunPhase::Defeat);
     }
 }
@@ -400,30 +390,39 @@ fn play_feedback(
                 juice(&mut cards, card, 0.6, 0.0);
                 juice(&mut cards, target, 0.5, 0.0);
             }
-            Event::Pitched { card, .. } => juice(&mut cards, card, 0.8, 0.0),
-            Event::CoinsGained { player, amount } => {
-                let pos = if player == HUMAN {
-                    Vec2::new(230.0, -5.0)
+            Event::Searched { player, card } => {
+                juice(&mut cards, card, 1.0, 0.0);
+                // The opponent's hand is hidden, so only say what *you* found.
+                let text = if player == HUMAN {
+                    format!("Found {}", battle.state.card(card).def().name)
                 } else {
-                    Vec2::new(230.0, 95.0)
+                    "Searched their deck".to_string()
                 };
-                // Jitter so rapid pitches don't stack illegibly.
-                let jitter = Vec2::new(
-                    rand::random_range(-60.0..60.0),
-                    rand::random_range(-10.0..10.0),
-                );
                 spawn_popup(
                     &mut commands,
-                    format!("+{amount} coin"),
-                    pos + jitter,
+                    text,
+                    deck_pos(player) + Vec2::new(-80.0, if player == HUMAN { 70.0 } else { -70.0 }),
                     GOLD,
-                    13.0,
-                    1.0,
+                    11.0,
+                    1.4,
                 );
             }
-            Event::Bought { card, .. } => {
-                juice(&mut cards, card, 1.2, 0.0);
-                commands.spawn_scene(sound_effect(assets.click.clone()));
+            Event::StatusApplied { card, status } => {
+                juice(&mut cards, card, 0.8, 5.0);
+                if let Some(p) = pos_of(&cards, card) {
+                    let text = match status {
+                        Status::Poisoned => "Poisoned!",
+                        Status::Stunned => "Stunned!",
+                    };
+                    spawn_popup(
+                        &mut commands,
+                        text,
+                        p + Vec2::new(-30.0, 50.0),
+                        STATUS.lighter(0.25),
+                        16.0,
+                        1.3,
+                    );
+                }
             }
             Event::Attacked {
                 player,
@@ -498,7 +497,7 @@ fn play_feedback(
                     );
                 }
             }
-            Event::GameOver { winner } => {
+            Event::GameOver { winner, reason } => {
                 let text = if winner == HUMAN {
                     "VICTORY!"
                 } else {
@@ -513,46 +512,86 @@ fn play_feedback(
                     40.0,
                     END_DELAY,
                 );
+                spawn_popup(
+                    &mut commands,
+                    win_reason_text(winner, reason),
+                    Vec2::new(-50.0, 15.0),
+                    PAPER,
+                    12.0,
+                    END_DELAY,
+                );
             }
             Event::Drew { .. } | Event::Shuffled { .. } => {}
         }
     }
 }
 
-/// Shows accumulated damage on creatures in play.
+/// One line explaining how a battle ended, from the human's point of view.
+pub fn win_reason_text(winner: PlayerIdx, reason: WinReason) -> &'static str {
+    match (winner == HUMAN, reason) {
+        (true, WinReason::Resolve) => "Their resolve broke.",
+        (true, WinReason::NoCreatures) => "They ran out of creatures.",
+        (true, WinReason::DeckOut) => "They ran out of cards to draw.",
+        (false, WinReason::Resolve) => "Your resolve broke.",
+        (false, WinReason::NoCreatures) => "You ran out of creatures.",
+        (false, WinReason::DeckOut) => "You ran out of cards to draw.",
+        (_, WinReason::TurnLimit) => "The turn limit was reached.",
+    }
+}
+
+/// Shows accumulated damage and special conditions on creatures in play.
 fn update_damage_badges(
     battle: Res<Battle>,
     cards: Query<(&CardView, &CardParts)>,
     mut vis: Query<&mut Visibility>,
     mut texts: Query<&mut Text2d>,
 ) {
-    let mut damage: HashMap<CardUid, u32> = HashMap::new();
+    let mut shown: HashMap<CardUid, (u32, String)> = HashMap::new();
     for p in [HUMAN, OPPONENT] {
         let me = &battle.state.players[p];
         for slot in me.slots() {
             let ip = me.slot(slot).expect("listed");
-            damage.insert(ip.top(), ip.damage);
+            let status: Vec<&str> = ip
+                .statuses()
+                .into_iter()
+                .map(|s| match s {
+                    Status::Poisoned => "PSN",
+                    Status::Stunned => "STUN",
+                })
+                .collect();
+            shown.insert(ip.top(), (ip.damage, status.join(" ")));
         }
     }
-    for (view, parts) in &cards {
-        let dmg = view.uid.and_then(|u| damage.get(&u)).copied().unwrap_or(0);
-        if let Ok(mut v) = vis.get_mut(parts.damage_badge) {
-            let want = if dmg > 0 {
+    let mut set = |badge: Entity, text_entity: Entity, value: Option<String>| {
+        if let Ok(mut v) = vis.get_mut(badge) {
+            v.set_if_neq(if value.is_some() {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
-            };
-            if *v != want {
-                *v = want;
-            }
+            });
         }
-        if dmg > 0
-            && let Ok(mut text) = texts.get_mut(parts.damage_text)
+        if let Some(value) = value
+            && let Ok(mut text) = texts.get_mut(text_entity)
+            && text.0 != value
         {
-            let s = dmg.to_string();
-            if text.0 != s {
-                text.0 = s;
-            }
+            text.0 = value;
         }
+    };
+    for (view, parts) in &cards {
+        let (dmg, status) = view
+            .uid
+            .and_then(|u| shown.get(&u))
+            .cloned()
+            .unwrap_or_default();
+        set(
+            parts.damage_badge,
+            parts.damage_text,
+            (dmg > 0).then(|| dmg.to_string()),
+        );
+        set(
+            parts.status_badge,
+            parts.status_text,
+            (!status.is_empty()).then_some(status),
+        );
     }
 }

@@ -27,6 +27,8 @@ pub const PAPER: Color = Color::srgb(0.96, 0.94, 0.88);
 pub const GOLD: Color = Color::srgb(0.98, 0.78, 0.24);
 pub const DANGER: Color = Color::srgb(0.93, 0.27, 0.25);
 pub const HEAL: Color = Color::srgb(0.40, 0.85, 0.45);
+/// Special-condition badges (poison, stun).
+pub const STATUS: Color = Color::srgb(0.52, 0.25, 0.68);
 pub const SHADOW: Color = Color::srgba(0.0, 0.0, 0.0, 0.45);
 pub const BACK_OUTER: Color = Color::srgb(0.16, 0.13, 0.30);
 pub const BACK_INNER: Color = Color::srgb(0.36, 0.25, 0.58);

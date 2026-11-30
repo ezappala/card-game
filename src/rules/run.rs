@@ -1,121 +1,137 @@
-//! Run structure: a sequence of battles with deck growth in between.
+//! The gauntlet: a fixed ladder of opponents ending in a boss, played with
+//! one deck of the player's choosing.
 
-use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
+use super::card::CardId::*;
 use super::{
     battle::{BattleState, Combatant, Event, STARTING_RESOLVE},
-    card::{CardId, CardKind, Stage},
+    deck::{Deck, DeckList},
 };
-use CardId::*;
 
-/// A scripted opponent.
+/// A scripted opponent with a fixed, legal deck.
 pub struct Encounter {
     pub name: &'static str,
     pub title: &'static str,
-    /// Resolve the opponent starts with (the StS-style "enemy HP" knob).
+    /// Resolve the opponent starts with (the main difficulty knob).
     pub resolve: u32,
-    pub deck: &'static [CardId],
+    pub list: DeckList,
 }
 
-/// The battles of a run, in order.
-pub static ENCOUNTERS: [Encounter; 3] = [
+impl Encounter {
+    pub fn deck(&self) -> Deck {
+        Deck::from_list(self.name, self.list)
+    }
+
+    /// Whether this is the final battle.
+    pub fn is_boss(&self) -> bool {
+        std::ptr::eq(self, ENCOUNTERS.last().expect("encounters"))
+    }
+}
+
+/// The battles of a gauntlet, in order. The last one is the boss.
+pub static ENCOUNTERS: [Encounter; 5] = [
     Encounter {
         name: "Grove Keeper",
-        title: "A patient tender of moss and vine.",
+        title: "A patient tender of moss and vine. Fire burns her garden.",
         resolve: 3,
-        deck: &[
-            Sproutling,
-            Sproutling,
-            Sproutling,
-            Thornwarden,
-            GrassEnergy,
-            GrassEnergy,
-            GrassEnergy,
-            GrassEnergy,
-            GrassEnergy,
-            GrassEnergy,
-            Potion,
-            QuickDraw,
+        list: &[
+            (3, Sproutling),
+            (1, Thornwarden),
+            (3, Sporeling),
+            (2, Scamperpup),
+            (14, GrassEnergy),
+            (3, Potion),
+            (1, FieldMedic),
+            (3, QuickDraw),
+        ],
+    },
+    Encounter {
+        name: "Cinder Duelist",
+        title: "Burns through her own energy for huge hits. Water douses her flames.",
+        resolve: 4,
+        list: &[
+            (3, Emberkit),
+            (3, Blazefang),
+            (2, Infernadon),
+            (3, Cinderpaw),
+            (2, Pyrrhawk),
+            (1, Magmaurus),
+            (11, FireEnergy),
+            (2, GrowthCharm),
+            (1, TauntingHorn),
+            (1, BattleCry),
+            (1, FieldResearcher),
         ],
     },
     Encounter {
         name: "Storm Tinkerer",
-        title: "Hoards coins and sparks in equal measure.",
+        title: "Stuns you, then strips your energy. Earth grounds her sparks.",
         resolve: 4,
-        deck: &[
-            Voltwisp,
-            Voltwisp,
-            Stormcaller,
-            Scamperpup,
-            Scamperpup,
-            LightningEnergy,
-            LightningEnergy,
-            LightningEnergy,
-            LightningEnergy,
-            LightningEnergy,
-            LightningEnergy,
-            CoinPurse,
-            Sabotage,
+        list: &[
+            (3, Voltwisp),
+            (1, Stormcaller),
+            (3, Sparkit),
+            (1, Ampereel),
+            (2, Scamperpup),
+            (13, LightningEnergy),
+            (1, Sabotage),
+            (3, QuickDraw),
+            (1, Switch),
+            (2, Potion),
         ],
     },
     Encounter {
-        name: "Tide Warden",
-        title: "The final guardian. Fire fears the water.",
-        resolve: 4,
-        deck: &[
-            Puddlefin,
-            Puddlefin,
-            Hoardling,
-            Tidalisk,
-            WaterEnergy,
-            WaterEnergy,
-            WaterEnergy,
-            WaterEnergy,
-            WaterEnergy,
-            WaterEnergy,
-            WaterEnergy,
-            FieldResearcher,
-            Potion,
-            Merchant,
+        name: "Quarry Baron",
+        title: "Walls of stone and a heavy fist. Grass splits the rock.",
+        resolve: 5,
+        list: &[
+            (3, Pebblet),
+            (2, Cragmaw),
+            (1, Titanolith),
+            (2, Boulderback),
+            (2, Grizzlord),
+            (13, EarthEnergy),
+            (2, Potion),
+            (2, BattleCry),
+            (2, FieldResearcher),
+            (1, GrowthCharm),
+        ],
+    },
+    Encounter {
+        name: "The Tempest Queen",
+        title: "The final challenger. Her tides drown fire and her storms break water; \
+                only a deck that can answer both will win.",
+        resolve: 6,
+        list: &[
+            (3, Puddlefin),
+            (2, Tidalisk),
+            (1, Leviathorn),
+            (3, Voltwisp),
+            (2, Stormcaller),
+            (1, Tempestral),
+            (6, WaterEnergy),
+            (6, LightningEnergy),
+            (2, Potion),
+            (1, BattleCry),
+            (1, TauntingHorn),
+            (2, FieldResearcher),
         ],
     },
 ];
 
-/// The deck every run starts with.
-pub fn starter_deck() -> Vec<CardId> {
-    vec![
-        Emberkit, Emberkit, Emberkit, Blazefang, Scamperpup, FireEnergy, FireEnergy, FireEnergy,
-        FireEnergy, FireEnergy, FireEnergy, Potion, CoinPurse,
-    ]
-}
-
-/// The cards shuffled into each battle's shared market.
-pub fn market_pool() -> Vec<CardId> {
-    let mut pool = Vec::new();
-    for id in CardId::ALL {
-        let copies = match &id.def().kind {
-            CardKind::Energy(_) => 3,
-            CardKind::Creature(c) if c.stage == Stage::Basic => 2,
-            CardKind::Creature(_) => 2,
-            CardKind::Trainer(_) => 2,
-        };
-        pool.extend(std::iter::repeat_n(id, copies));
-    }
-    pool
-}
-
-/// Long-lived state for one attempt at clearing every encounter.
+/// One attempt at beating every encounter with one deck.
 pub struct RunState {
-    pub deck: Vec<CardId>,
+    pub deck: Deck,
     /// Index into [`ENCOUNTERS`] of the next battle.
     pub floor: usize,
     rng: StdRng,
 }
 
 impl RunState {
-    pub fn new(seed: u64) -> Self {
+    pub fn new(deck: Deck, seed: u64) -> Self {
         Self {
-            deck: starter_deck(),
+            deck,
             floor: 0,
             rng: StdRng::seed_from_u64(seed),
         }
@@ -129,69 +145,55 @@ impl RunState {
         self.floor >= ENCOUNTERS.len()
     }
 
-    /// Starts the battle for the current floor.
+    /// Starts the battle for the current floor (also used to retry it).
     pub fn start_battle(&mut self) -> Option<(BattleState, Vec<Event>)> {
         let enc = self.encounter()?;
         let seed = self.rng.random();
         Some(BattleState::new(
             Combatant {
                 name: "You".to_string(),
-                deck: self.deck.clone(),
+                deck: self.deck.cards.clone(),
                 resolve: STARTING_RESOLVE,
             },
             Combatant {
                 name: enc.name.to_string(),
-                deck: enc.deck.to_vec(),
+                deck: enc.deck().cards,
                 resolve: enc.resolve,
             },
-            market_pool(),
             seed,
         ))
     }
 
-    /// Records a victory: cards bought during the battle join the deck.
-    pub fn record_victory(&mut self, bought: &[CardId]) {
-        self.deck.extend_from_slice(bought);
+    /// Records a victory and moves on to the next opponent.
+    pub fn record_victory(&mut self) {
         self.floor += 1;
-    }
-
-    /// Three distinct non-energy cards to choose a reward from.
-    pub fn reward_choices(&mut self) -> Vec<CardId> {
-        let mut pool: Vec<CardId> = CardId::ALL
-            .into_iter()
-            .filter(|id| id.def().energy().is_none())
-            .collect();
-        pool.shuffle(&mut self.rng);
-        pool.truncate(3);
-        pool
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::deck::PREBUILT;
 
     #[test]
-    fn every_deck_has_a_basic_creature() {
-        let has_basic = |deck: &[CardId]| {
-            deck.iter()
-                .any(|id| id.def().creature().is_some_and(|c| c.stage == Stage::Basic))
-        };
-        assert!(has_basic(&starter_deck()));
+    fn encounter_decks_are_legal() {
         for enc in &ENCOUNTERS {
-            assert!(has_basic(enc.deck), "{}", enc.name);
+            let deck = enc.deck();
+            assert!(deck.is_legal(), "{}: {:?}", enc.name, deck.problems());
+            crate::rules::deck::tests::assert_evolutions_supported(&deck, enc.name);
         }
+        assert!(ENCOUNTERS.last().unwrap().is_boss());
+        assert!(!ENCOUNTERS[0].is_boss());
     }
 
     #[test]
-    fn victory_adds_bought_cards_and_advances() {
-        let mut run = RunState::new(1);
-        let before = run.deck.len();
-        run.record_victory(&[Potion, Merchant]);
-        assert_eq!(run.deck.len(), before + 2);
-        assert_eq!(run.floor, 1);
-        let choices = run.reward_choices();
-        assert_eq!(choices.len(), 3);
-        assert!(choices.iter().all(|c| c.def().energy().is_none()));
+    fn victory_advances_through_the_gauntlet() {
+        let mut run = RunState::new(PREBUILT[0].deck(), 1);
+        for _ in 0..ENCOUNTERS.len() {
+            assert!(run.start_battle().is_some());
+            run.record_victory();
+        }
+        assert!(run.is_complete());
+        assert!(run.start_battle().is_none());
     }
 }

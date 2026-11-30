@@ -1,4 +1,4 @@
-//! Chunky in-world buttons (End Turn, attacks, reward choices).
+//! Chunky in-world buttons (End Turn, attacks, menus).
 //!
 //! They live in world space with the cards, so they scale with the table and
 //! share the same pointer handling. Hovering pops them up; pressing squishes.
@@ -29,8 +29,13 @@ pub(super) fn plugin(app: &mut App) {
 pub enum ButtonAction {
     EndTurn,
     Attack(usize),
-    SkipReward,
+    /// Move on from the between-battle screen.
+    Continue,
+    /// Replay the battle just lost.
+    Retry,
     ToTitle,
+    /// Flip a deck shelf page by this many pages.
+    ShelfPage(i32),
 }
 
 #[derive(Component, Debug, Clone)]

@@ -7,8 +7,8 @@
 //!  y
 //! 360 ┌──────────────────────────────────────────────────────────────┐
 //!     │            [opponent hand, face down]          disc  deck    │
-//! 190 │ [bench][bench][bench]  [ACTIVE]                 opp stats    │
-//!     │  log ...                        [market x5]  mkt-deck        │
+//! 190 │ [bench][bench][bench]  [ACTIVE]  [played]       opp stats    │
+//!     │  log ...                                         turn         │
 //! -70 │ [bench][bench][bench]  [ACTIVE] [atk btns]      your stats   │
 //!     │                                   [played]     [END TURN]    │
 //!-300 │                [your hand, fanned]             disc  deck    │
@@ -27,7 +27,7 @@ use super::{
     style::{CARD_SIZE, DESIGN_SIZE},
 };
 use crate::rules::{
-    battle::{Action, BattleState, CardUid, HUMAN, OPPONENT, Pending, PlayerIdx, Slot},
+    battle::{Action, BattleState, CardUid, HUMAN, OPPONENT, PlayerIdx, Slot},
     card::{CardKind, Stage, Targeting},
 };
 
@@ -43,7 +43,6 @@ pub(super) fn plugin(app: &mut App) {
 pub const ACTIVE_SCALE: f32 = 1.0;
 pub const BENCH_SCALE: f32 = 0.85;
 pub const PILE_SCALE: f32 = 0.7;
-pub const MARKET_SCALE: f32 = 0.62;
 pub const PLAYED_SCALE: f32 = 0.5;
 pub const ENERGY_SCALE: f32 = 0.34;
 pub const HOVER_ZOOM: f32 = 1.75;
@@ -73,17 +72,6 @@ fn played_pos(p: PlayerIdx, i: usize) -> Vec2 {
         100.0 + i as f32 * 28.0,
         if p == HUMAN { -175.0 } else { 120.0 },
     )
-}
-
-pub fn market_pos(i: usize) -> Vec2 {
-    Vec2::new(70.0 + i as f32 * 80.0, 45.0)
-}
-
-pub const MARKET_DECK_POS: Vec2 = Vec2::new(480.0, 45.0);
-
-/// The area that accepts cards to pitch for coins.
-pub fn market_rect() -> Rect {
-    Rect::new(20.0, -15.0, 520.0, 100.0)
 }
 
 /// The human's bench row (drop a basic creature anywhere here).
@@ -118,8 +106,6 @@ mod zone {
     pub const DISCARD: u32 = 3;
     pub const PLAYED: u32 = 4;
     pub const PLAY: u32 = 5;
-    pub const MARKET: u32 = 6;
-    pub const MARKET_DECK: u32 = 7;
 }
 
 #[derive(Debug, Clone)]
@@ -250,21 +236,6 @@ fn place_all(state: &BattleState, t: f32) -> Vec<(CardUid, Placement)> {
         }
     }
 
-    for (i, &c) in state.market.deck.iter().enumerate() {
-        let pos = MARKET_DECK_POS + Vec2::new(0.0, i as f32 * 0.4);
-        let mut pl = Placement::new(pos, MARKET_SCALE, 150.0 + i as f32, false, 0, i);
-        pl.zone = zone::MARKET_DECK * 2;
-        pl.shadow = i + 1 == state.market.deck.len();
-        out.push((c, pl));
-    }
-    for (i, c) in state.market.row.iter().enumerate() {
-        if let Some(c) = *c {
-            let mut pl = Placement::new(market_pos(i), MARKET_SCALE, 210.0 + i as f32, true, 0, i);
-            pl.zone = zone::MARKET * 2;
-            pl.interact = Interact::Click;
-            out.push((c, pl));
-        }
-    }
     out
 }
 
@@ -282,9 +253,6 @@ pub fn slot_at(state: &BattleState, p: PlayerIdx, point: Vec2) -> Option<Slot> {
 
 /// Translates dropping hand card `card` at `point` into an action.
 pub fn drop_action(state: &BattleState, card: CardUid, point: Vec2) -> Option<Action> {
-    if market_rect().contains(point) {
-        return Some(Action::Pitch { card });
-    }
     let slot = slot_at(state, HUMAN, point);
     let def = state.card(card).def();
     match &def.kind {
@@ -304,6 +272,13 @@ pub fn drop_action(state: &BattleState, card: CardUid, point: Vec2) -> Option<Ac
                 card,
                 target: Some(s),
             }),
+            Targeting::OpponentBench => match slot_at(state, OPPONENT, point) {
+                Some(s @ Slot::Bench(_)) => Some(Action::PlayTrainer {
+                    card,
+                    target: Some(s),
+                }),
+                _ => None,
+            },
         },
     }
 }
@@ -340,18 +315,20 @@ pub fn click_action(state: &BattleState, card: CardUid) -> Option<Action> {
         })
 }
 
-/// Whether dropping the currently dragged card on `slot` would be legal.
-fn accepts(state: &BattleState, dragged: CardUid, slot: Slot) -> bool {
+/// Whether dropping the currently dragged card on player `p`'s `slot` would
+/// be legal.
+fn accepts(state: &BattleState, dragged: CardUid, p: PlayerIdx, slot: Slot) -> bool {
     let me = &state.players[HUMAN];
     if me.hand.contains(&dragged) {
         let probe = match slot {
-            Slot::Active => active_pos(HUMAN),
-            Slot::Bench(i) => bench_pos(HUMAN, i),
+            Slot::Active => active_pos(p),
+            Slot::Bench(i) => bench_pos(p, i),
         };
         return drop_action(state, dragged, probe).is_some_and(|a| state.validate(a).is_ok());
     }
     // A benched creature dragged onto the active slot retreats (or promotes).
-    if slot == Slot::Active
+    if p == HUMAN
+        && slot == Slot::Active
         && let Some(Slot::Bench(bench)) = me.slot_of(dragged)
     {
         return state.validate(Action::Retreat { bench }).is_ok()
@@ -380,22 +357,24 @@ fn layout_battle(
         .filter(|d| d.moved)
         .and_then(|d| cards.get(d.entity).ok())
         .and_then(|(_, v, _)| v.uid);
-    let promoting = state.pending == Some(Pending::Promote(HUMAN));
+    let promoting = state.promoting() == Some(HUMAN);
     let half_design = DESIGN_SIZE / 2.0;
 
     let mut placements: std::collections::HashMap<CardUid, Placement> =
         place_all(state, t).into_iter().collect();
 
     // Pulse creatures that would accept the dragged card (or must be chosen).
-    for slot in state.players[HUMAN].slots() {
-        let ip = state.players[HUMAN].slot(slot).expect("listed");
-        let pulse = match dragged_uid {
-            Some(d) => accepts(state, d, slot),
-            None => promoting && matches!(slot, Slot::Bench(_)),
-        };
-        if pulse && let Some(pl) = placements.get_mut(&ip.top()) {
-            pl.scale *= 1.07 + (t * 9.0).sin() * 0.03;
-            pl.rot += (t * 7.0).sin() * 0.03;
+    for p in [HUMAN, OPPONENT] {
+        for slot in state.players[p].slots() {
+            let ip = state.players[p].slot(slot).expect("listed");
+            let pulse = match dragged_uid {
+                Some(d) => accepts(state, d, p, slot),
+                None => p == HUMAN && promoting && matches!(slot, Slot::Bench(_)),
+            };
+            if pulse && let Some(pl) = placements.get_mut(&ip.top()) {
+                pl.scale *= 1.07 + (t * 9.0).sin() * 0.03;
+                pl.rot += (t * 7.0).sin() * 0.03;
+            }
         }
     }
 
@@ -469,7 +448,7 @@ mod tests {
     };
 
     fn battle(deck: Vec<CardId>) -> BattleState {
-        BattleState::new(
+        BattleState::with_first(
             Combatant {
                 name: "You".into(),
                 deck,
@@ -477,11 +456,11 @@ mod tests {
             },
             Combatant {
                 name: "Foe".into(),
-                deck: vec![Puddlefin; 8],
+                deck: vec![Puddlefin; 15],
                 resolve: 5,
             },
-            vec![Potion; 8],
             3,
+            HUMAN,
         )
         .0
     }
@@ -497,7 +476,7 @@ mod tests {
     #[test]
     fn dropping_energy_on_a_creature_attaches_it() {
         let b = battle(vec![
-            Emberkit, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy,
+            Emberkit, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy,
         ]);
         let e = in_hand(&b, FireEnergy);
         assert_eq!(
@@ -512,23 +491,34 @@ mod tests {
     }
 
     #[test]
-    fn dropping_anything_on_the_market_pitches_it() {
-        let b = battle(vec![
-            Emberkit, FireEnergy, Emberkit, Potion, FireEnergy, FireEnergy,
-        ]);
-        for &c in &b.players[HUMAN].hand {
-            assert_eq!(
-                drop_action(&b, c, market_pos(2)),
-                Some(Action::Pitch { card: c })
-            );
-        }
+    fn gust_trainers_drop_on_the_opponents_bench() {
+        let mut b = battle(
+            std::iter::once(Emberkit)
+                .chain([TauntingHorn; 20])
+                .collect(),
+        );
+        let horn = in_hand(&b, TauntingHorn);
+        assert_eq!(drop_action(&b, horn, bench_pos(OPPONENT, 0)), None);
+        let extra = b.players[OPPONENT].hand[0];
+        b.apply(Action::EndTurn).unwrap();
+        b.apply(Action::PlayBasic { card: extra }).unwrap();
+        b.apply(Action::EndTurn).unwrap();
+        let gust = drop_action(&b, horn, bench_pos(OPPONENT, 0));
+        assert_eq!(
+            gust,
+            Some(Action::PlayTrainer {
+                card: horn,
+                target: Some(Slot::Bench(0))
+            })
+        );
+        assert!(b.validate(gust.unwrap()).is_ok());
+        assert!(accepts(&b, horn, OPPONENT, Slot::Bench(0)));
+        assert!(!accepts(&b, horn, HUMAN, Slot::Active));
     }
 
     #[test]
     fn basics_go_to_the_bench_row() {
-        let b = battle(vec![
-            Emberkit, Emberkit, Emberkit, Emberkit, Emberkit, Emberkit,
-        ]);
+        let b = battle(vec![Emberkit; 10]);
         let c = b.players[HUMAN].hand[0];
         assert_eq!(
             drop_action(&b, c, bench_pos(HUMAN, 1)),

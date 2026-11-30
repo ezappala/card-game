@@ -16,15 +16,14 @@ use super::{
 };
 use crate::rules::{
     battle::CardUid,
-    card::{AttackEffect, CardId, CardKind, Stage, TrainerClass, TrainerEffect},
+    card::{CardId, CardKind, Stage, TrainerClass, TrainerEffect},
     element::Element,
 };
 
 /// Marks a card entity and identifies what it shows.
 #[derive(Component, Debug, Clone)]
 pub struct CardView {
-    pub id: CardId,
-    /// The physical card in the current battle, if any (reward cards have none).
+    /// The physical card in the current battle, if any (deck boxes and collection cards have none).
     pub uid: Option<CardUid>,
 }
 
@@ -33,6 +32,8 @@ pub struct CardView {
 pub struct CardParts {
     pub damage_badge: Entity,
     pub damage_text: Entity,
+    pub status_badge: Entity,
+    pub status_text: Entity,
 }
 
 /// Spawns a card at `pos`, showing its face or back.
@@ -48,7 +49,7 @@ pub fn spawn_card(
     let root = commands
         .spawn((
             Name::new(format!("Card {}", id.def().name)),
-            CardView { id, uid },
+            CardView { uid },
             Motion::at(pos, scale),
             CardTarget {
                 scale,
@@ -80,7 +81,7 @@ pub fn spawn_card(
             ChildOf(root),
         ))
         .id();
-    let (damage_badge, damage_text) = spawn_face(commands, shapes, id, face);
+    let parts = spawn_face(commands, shapes, id, face);
 
     let back = commands
         .spawn((
@@ -103,10 +104,7 @@ pub fn spawn_card(
             face,
             back,
         },
-        CardParts {
-            damage_badge,
-            damage_text,
-        },
+        parts,
     ));
     root
 }
@@ -139,13 +137,8 @@ fn spawn_back(commands: &mut Commands, shapes: &Shapes, back: Entity) {
     }
 }
 
-/// Spawns the face children. Returns the damage badge and its text entity.
-fn spawn_face(
-    commands: &mut Commands,
-    shapes: &Shapes,
-    id: CardId,
-    face: Entity,
-) -> (Entity, Entity) {
+/// Spawns the face children. Returns the badges that change at runtime.
+fn spawn_face(commands: &mut Commands, shapes: &Shapes, id: CardId, face: Entity) -> CardParts {
     let def = id.def();
     let element = def.element();
     let (frame, body, art) = element_colors(element);
@@ -171,26 +164,6 @@ fn spawn_face(
         Transform::from_xyz(0.0, 25.0, 0.15),
     ));
 
-    // Cost badge.
-    child((
-        shapes.circle(19.0, INK),
-        Transform::from_xyz(-43.0, 63.0, 0.42),
-    ));
-    child((
-        shapes.circle(16.0, GOLD),
-        Transform::from_xyz(-43.0, 63.0, 0.43),
-    ));
-    commands.spawn((
-        text2d(
-            def.cost.to_string(),
-            9.0,
-            INK,
-            Anchor::CENTER,
-            Vec3::new(-43.0, 63.0, 0.45),
-        ),
-        ChildOf(face),
-    ));
-
     // Name.
     let name_size = if def.name.len() > 12 { 7.5 } else { 9.0 };
     commands.spawn((
@@ -199,21 +172,16 @@ fn spawn_face(
             name_size,
             INK,
             Anchor::CENTER_LEFT,
-            Vec3::new(-31.0, 57.0, 0.4),
+            Vec3::new(-44.0, 57.0, 0.4),
         ),
         ChildOf(face),
     ));
 
     // Art.
     match &def.kind {
-        CardKind::Creature(c) => spawn_critter(
-            commands,
-            shapes,
-            face,
-            id,
-            c.element,
-            matches!(c.stage, Stage::Stage1(_)),
-        ),
+        CardKind::Creature(c) => {
+            spawn_critter(commands, shapes, face, id, c.element, c.stage.level())
+        }
         CardKind::Energy(e) => {
             commands.spawn((
                 shapes.circle(40.0, frame),
@@ -238,12 +206,19 @@ fn spawn_face(
         }
         CardKind::Trainer(t) => {
             let glyph = match t.effect {
-                TrainerEffect::Heal(_) => "+",
+                TrainerEffect::Heal(_) | TrainerEffect::HealAll(_) => "+",
+                TrainerEffect::Cure(_) => "+!",
                 TrainerEffect::Draw(_) => "?",
-                TrainerEffect::GainCoins(_) | TrainerEffect::CoinsAndDraw(..) => "$",
+                TrainerEffect::Refresh(_) => "~",
                 TrainerEffect::SwitchActive => "<>",
+                TrainerEffect::PullOpponent => ">>",
                 TrainerEffect::DiscardOpponentEnergy => "X",
                 TrainerEffect::RecoverEnergy(_) => "@",
+                TrainerEffect::SearchBasic
+                | TrainerEffect::SearchEvolution
+                | TrainerEffect::SearchEnergy(_) => "#",
+                TrainerEffect::DamageBoost(_) => "!",
+                TrainerEffect::Revive => "^",
             };
             commands.spawn((
                 shapes.rect(Vec2::splat(36.0), INK),
@@ -261,7 +236,8 @@ fn spawn_face(
     let type_line = match &def.kind {
         CardKind::Creature(c) => match c.stage {
             Stage::Basic => format!("Basic {}", c.element),
-            Stage::Stage1(from) => format!("Evolves from {}", from.def().name),
+            Stage::Stage1(from) => format!("Stage 1 - from {}", from.def().name),
+            Stage::Stage2(from) => format!("Stage 2 - from {}", from.def().name),
         },
         CardKind::Energy(_) => "Basic Energy".to_string(),
         CardKind::Trainer(t) => match t.class {
@@ -325,7 +301,7 @@ fn spawn_face(
                         Vec3::new(-39.0 + j as f32 * 9.0, y - 9.0, 0.3),
                     );
                 }
-                if let Some(text) = short_effect(attack.effect) {
+                if let Some(text) = attack.effect.short() {
                     let x = -39.0 + attack.cost.len() as f32 * 9.0;
                     commands.spawn((
                         text2d(
@@ -391,17 +367,26 @@ fn spawn_face(
             ChildOf(damage_badge),
         ))
         .id();
-    (damage_badge, damage_text)
-}
-
-fn short_effect(effect: AttackEffect) -> Option<String> {
-    match effect {
-        AttackEffect::None => None,
-        AttackEffect::DiscardEnergy(n) => Some(format!("discard {n} energy")),
-        AttackEffect::HealSelf(n) => Some(format!("heal {n}")),
-        AttackEffect::Draw(n) => Some(format!("draw {n}")),
-        AttackEffect::GainCoins(n) => Some(format!("bank {n} coins")),
-        AttackEffect::BenchDamage(n) => Some(format!("{n} to bench")),
+    // Status badge (hidden unless poisoned or stunned).
+    let status_badge = commands
+        .spawn((
+            shapes.rect(Vec2::new(44.0, 16.0), STATUS),
+            Transform::from_xyz(-24.0, 40.0, 0.5),
+            Visibility::Hidden,
+            ChildOf(face),
+        ))
+        .id();
+    let status_text = commands
+        .spawn((
+            text2d("", 6.5, PAPER, Anchor::CENTER, Vec3::new(0.0, 0.0, 0.05)),
+            ChildOf(status_badge),
+        ))
+        .id();
+    CardParts {
+        damage_badge,
+        damage_text,
+        status_badge,
+        status_text,
     }
 }
 
@@ -433,13 +418,14 @@ fn spawn_critter(
     parent: Entity,
     id: CardId,
     element: Element,
-    evolved: bool,
+    level: u32,
 ) {
+    let evolved = level > 0;
     let (frame, body_light, _) = element_colors(element);
     let seed = id as u32;
     let center = Vec2::new(0.0, 22.0);
-    let body = if evolved { 38.0 } else { 30.0 };
-    let ear = if evolved { 15.0 } else { 11.0 };
+    let body = 30.0 + level as f32 * 5.0;
+    let ear = 11.0 + level as f32 * 3.0;
     let ear_spread = body * 0.42 + (seed % 3) as f32 * 2.0;
     let ear_y = body * 0.38;
     let z = 0.2;
@@ -453,8 +439,14 @@ fn spawn_critter(
     };
     circle(ear, frame, Vec2::new(-ear_spread, ear_y), 0.0);
     circle(ear, frame, Vec2::new(ear_spread, ear_y), 0.0);
-    if evolved {
+    if level == 1 {
         circle(10.0, GOLD, Vec2::new(0.0, body * 0.52), 0.0);
+    } else if level >= 2 {
+        // A three-point crown for stage 2s.
+        for x in [-9.0, 0.0, 9.0] {
+            let y = if x == 0.0 { 0.6 } else { 0.5 };
+            circle(9.0, GOLD, Vec2::new(x, body * y), 0.0);
+        }
     }
     circle(body + 3.0, frame, Vec2::ZERO, 0.01);
     circle(body, body_light, Vec2::ZERO, 0.02);

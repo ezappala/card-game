@@ -45,7 +45,7 @@ pub enum Interact {
     Inspect,
     /// Hover to zoom, press to drag (or click for its default action).
     Drag,
-    /// Hover to zoom, click to activate (buy, pick a reward).
+    /// Hover to zoom, click to activate (pick a deck, add a card).
     Click,
 }
 
@@ -341,7 +341,7 @@ fn animate_shadow(
     }
 }
 
-/// Floating text (damage numbers, coin gains) that rises, pops and fades.
+/// Floating text (damage numbers, toasts) that rises, pops and fades.
 #[derive(Component, Debug, Clone)]
 pub struct Popup {
     pub age: f32,

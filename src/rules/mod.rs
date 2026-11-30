@@ -7,5 +7,6 @@
 pub mod ai;
 pub mod battle;
 pub mod card;
+pub mod deck;
 pub mod element;
 pub mod run;

@@ -8,11 +8,11 @@
 
 use std::fmt;
 
-use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 use super::{
     card::{
-        AttackEffect, CardId, PITCH_VALUE, RESISTANCE_REDUCTION, Stage, Targeting, TrainerClass,
+        AttackEffect, CardId, CreatureDef, RESISTANCE_REDUCTION, Targeting, TrainerClass,
         TrainerEffect,
     },
     element::{Element, can_pay},
@@ -26,21 +26,30 @@ pub const HUMAN: PlayerIdx = 0;
 /// The AI opponent's index.
 pub const OPPONENT: PlayerIdx = 1;
 
-/// Cards drawn during cleanup at the end of each turn (and at setup).
-pub const HAND_SIZE: usize = 5;
+/// Cards in each player's opening hand.
+pub const HAND_SIZE: usize = 7;
 /// Maximum number of benched creatures.
 pub const BENCH_SIZE: usize = 3;
 /// Resolve the human starts each battle with. Reaching zero loses.
 /// Opponents' resolve is set per encounter.
 pub const STARTING_RESOLVE: u32 = 5;
-/// Face-up slots in the shared market row.
-pub const MARKET_SIZE: usize = 5;
+/// Damage a poisoned creature takes at the end of its owner's turn.
+pub const POISON_DAMAGE: u32 = 20;
 /// Safety valve: after this many turns the player with more resolve wins.
 pub const MAX_TURNS: u32 = 80;
 
 /// The other player.
 pub fn opponent_of(p: PlayerIdx) -> PlayerIdx {
     1 - p
+}
+
+/// "Your" for the human ("You"), otherwise "Name's", for the log.
+fn possessive(name: &str) -> String {
+    if name == "You" {
+        "Your".to_string()
+    } else {
+        format!("{name}'s")
+    }
 }
 
 /// A unique physical card within one battle. Stable for the whole battle, so
@@ -53,6 +62,15 @@ pub struct CardUid(pub u32);
 pub enum Slot {
     Active,
     Bench(usize),
+}
+
+/// A special condition on an active creature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Takes [`POISON_DAMAGE`] at the end of its owner's turn.
+    Poisoned,
+    /// Can't attack during its owner's next turn.
+    Stunned,
 }
 
 /// A creature in play, along with everything attached to it.
@@ -68,6 +86,8 @@ pub struct InPlay {
     /// The turn this creature entered play or last evolved. Creatures can't
     /// evolve on the same turn.
     pub entered_turn: u32,
+    pub poisoned: bool,
+    pub stunned: bool,
 }
 
 impl InPlay {
@@ -77,6 +97,8 @@ impl InPlay {
             energy: Vec::new(),
             damage: 0,
             entered_turn: turn,
+            poisoned: false,
+            stunned: false,
         }
     }
 
@@ -92,6 +114,24 @@ impl InPlay {
     pub fn all_cards(&self) -> impl Iterator<Item = CardUid> + '_ {
         self.stack.iter().chain(self.energy.iter()).copied()
     }
+
+    /// Removes all special conditions.
+    fn clear_status(&mut self) {
+        self.poisoned = false;
+        self.stunned = false;
+    }
+
+    /// Active special conditions, for display.
+    pub fn statuses(&self) -> Vec<Status> {
+        let mut out = Vec::new();
+        if self.poisoned {
+            out.push(Status::Poisoned);
+        }
+        if self.stunned {
+            out.push(Status::Stunned);
+        }
+        out
+    }
 }
 
 /// Everything one player owns during a battle.
@@ -102,23 +142,17 @@ pub struct PlayerState {
     pub deck: Vec<CardUid>,
     pub hand: Vec<CardUid>,
     pub discard: Vec<CardUid>,
-    /// Trainers played and cards pitched this turn. They stay "on the table"
-    /// until cleanup so they can't be reshuffled and redrawn mid-turn
-    /// (which would allow infinite draw loops in thin decks).
+    /// Trainers played this turn. They sit on the table until the end of the
+    /// turn so both players can see what happened, then go to the discard.
     pub played: Vec<CardUid>,
     pub active: Option<InPlay>,
     pub bench: Vec<InPlay>,
     pub resolve: u32,
-    /// Coins available to spend this turn. Reset during cleanup.
-    pub coins: u32,
-    /// Coins that will be added at the start of this player's next turn.
-    pub banked_coins: u32,
     pub energy_attached: bool,
     pub supporter_played: bool,
     pub retreated: bool,
-    /// Card designs bought from the market this battle. On victory they join
-    /// the run deck.
-    pub bought: Vec<CardId>,
+    /// Extra damage to the opponent's active this turn (Battle Cry).
+    pub damage_bonus: u32,
 }
 
 impl PlayerState {
@@ -132,12 +166,10 @@ impl PlayerState {
             active: None,
             bench: Vec::new(),
             resolve,
-            coins: 0,
-            banked_coins: 0,
             energy_attached: false,
             supporter_played: false,
             retreated: false,
-            bought: Vec::new(),
+            damage_bonus: 0,
         }
     }
 
@@ -174,14 +206,6 @@ impl PlayerState {
     }
 }
 
-/// The shared Dominion-style market.
-#[derive(Debug, Clone)]
-pub struct Market {
-    pub row: [Option<CardUid>; MARKET_SIZE],
-    /// Refill pile. The last element is the top card.
-    pub deck: Vec<CardUid>,
-}
-
 /// A decision that must be made before anything else can happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pending {
@@ -197,7 +221,7 @@ pub enum Action {
     PlayBasic {
         card: CardUid,
     },
-    /// Evolve a creature in play with a stage-1 card from hand.
+    /// Evolve a creature in play with an evolution card from hand.
     Evolve {
         card: CardUid,
         target: Slot,
@@ -207,18 +231,11 @@ pub enum Action {
         card: CardUid,
         target: Slot,
     },
-    /// Play a trainer card from hand.
+    /// Play a trainer card from hand. For [`Targeting::OpponentBench`]
+    /// trainers the slot is on the opponent's side.
     PlayTrainer {
         card: CardUid,
         target: Option<Slot>,
-    },
-    /// Discard a card from hand for [`PITCH_VALUE`] coins.
-    Pitch {
-        card: CardUid,
-    },
-    /// Buy the card in a market slot into your discard pile.
-    Buy {
-        slot: usize,
     },
     /// Swap the active creature with a benched one, discarding energy equal
     /// to the active creature's retreat cost.
@@ -236,6 +253,19 @@ pub enum Action {
     EndTurn,
 }
 
+/// How a battle was decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinReason {
+    /// The loser's resolve reached zero.
+    Resolve,
+    /// The loser's active was knocked out with nothing on the bench.
+    NoCreatures,
+    /// The loser had to draw from an empty deck.
+    DeckOut,
+    /// [`MAX_TURNS`] passed.
+    TurnLimit,
+}
+
 /// Something that happened while resolving an action.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -250,6 +280,7 @@ pub enum Event {
     Shuffled {
         player: PlayerIdx,
     },
+    /// A creature was put into play or a trainer was played.
     Played {
         player: PlayerIdx,
         card: CardUid,
@@ -263,15 +294,8 @@ pub enum Event {
         card: CardUid,
         target: CardUid,
     },
-    Pitched {
-        player: PlayerIdx,
-        card: CardUid,
-    },
-    CoinsGained {
-        player: PlayerIdx,
-        amount: u32,
-    },
-    Bought {
+    /// A card was taken from the deck into the hand by a search effect.
+    Searched {
         player: PlayerIdx,
         card: CardUid,
     },
@@ -295,6 +319,10 @@ pub enum Event {
         card: CardUid,
         amount: u32,
     },
+    StatusApplied {
+        card: CardUid,
+        status: Status,
+    },
     EnergyDiscarded {
         card: CardUid,
     },
@@ -305,6 +333,7 @@ pub enum Event {
     },
     GameOver {
         winner: PlayerIdx,
+        reason: WinReason,
     },
 }
 
@@ -322,17 +351,28 @@ impl std::error::Error for RuleError {}
 
 type RuleResult<T = ()> = Result<T, RuleError>;
 
+/// The result of an attack against the current defender, before it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamagePreview {
+    pub damage: u32,
+    pub weak: bool,
+    pub resisted: bool,
+}
+
 /// A complete battle between [`HUMAN`] and [`OPPONENT`].
 #[derive(Debug, Clone)]
 pub struct BattleState {
     pub players: [PlayerState; 2],
-    pub market: Market,
-    /// Global turn counter, starting at 1. The human takes odd turns.
+    /// Global turn counter, starting at 1.
     pub turn: u32,
+    /// Who took turn 1.
+    pub first: PlayerIdx,
     /// Whose turn it is.
     pub current: PlayerIdx,
-    pub pending: Option<Pending>,
+    /// Decisions to make before play continues, oldest first.
+    pub pending: Vec<Pending>,
     pub winner: Option<PlayerIdx>,
+    pub win_reason: Option<WinReason>,
     /// Card design for each [`CardUid`], indexed by `uid.0`.
     cards: Vec<CardId>,
     rng: StdRng,
@@ -348,28 +388,37 @@ pub struct Combatant {
 }
 
 impl BattleState {
+    /// Sets up a battle with a random first player. See [`Self::with_first`].
+    pub fn new(human: Combatant, opponent: Combatant, seed: u64) -> (Self, Vec<Event>) {
+        let first = if StdRng::seed_from_u64(seed ^ 0x5eed).random_bool(0.5) {
+            HUMAN
+        } else {
+            OPPONENT
+        };
+        Self::with_first(human, opponent, seed, first)
+    }
+
     /// Sets up a battle. Each player shuffles, reveals cards from the top of
     /// their deck until a basic creature is found and makes it their active
-    /// creature (no mulligans), then draws [`HAND_SIZE`] cards.
-    pub fn new(
+    /// creature (no mulligans), then draws [`HAND_SIZE`] cards. `first` then
+    /// starts turn 1 by drawing a card.
+    pub fn with_first(
         human: Combatant,
         opponent: Combatant,
-        market_pool: Vec<CardId>,
         seed: u64,
+        first: PlayerIdx,
     ) -> (Self, Vec<Event>) {
         let mut state = BattleState {
             players: [
                 PlayerState::new(human.name.clone(), human.resolve),
                 PlayerState::new(opponent.name.clone(), opponent.resolve),
             ],
-            market: Market {
-                row: [None; MARKET_SIZE],
-                deck: Vec::new(),
-            },
             turn: 1,
-            current: HUMAN,
-            pending: None,
+            first,
+            current: first,
+            pending: Vec::new(),
             winner: None,
+            win_reason: None,
             cards: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
             log: Vec::new(),
@@ -389,21 +438,14 @@ impl BattleState {
             state.players[p].deck = deck;
         }
 
-        let mut market: Vec<CardUid> = market_pool.iter().map(|&id| state.mint(id)).collect();
-        market.shuffle(&mut state.rng);
-        state.market.deck = market;
-        for slot in 0..MARKET_SIZE {
-            state.market.row[slot] = state.market.deck.pop();
-        }
-
         for p in [HUMAN, OPPONENT] {
             state.draw(p, HAND_SIZE, &mut events);
         }
-        state.log("The battle begins!".to_string());
-        events.push(Event::TurnStarted {
-            player: HUMAN,
-            turn: 1,
-        });
+        state.log(format!(
+            "The battle begins! {} goes first.",
+            state.players[first].name
+        ));
+        state.start_turn(&mut events);
         (state, events)
     }
 
@@ -428,10 +470,11 @@ impl BattleState {
     }
 
     fn is_basic(&self, uid: CardUid) -> bool {
-        self.card(uid)
-            .def()
-            .creature()
-            .is_some_and(|c| c.stage == Stage::Basic)
+        self.card(uid).def().is_basic()
+    }
+
+    fn creature(&self, uid: CardUid) -> Option<&'static CreatureDef> {
+        self.card(uid).def().creature()
     }
 
     fn log(&mut self, line: String) {
@@ -443,16 +486,24 @@ impl BattleState {
         if self.winner.is_some() {
             return None;
         }
-        match self.pending {
-            Some(Pending::Promote(p)) => Some(p),
+        match self.pending.first() {
+            Some(Pending::Promote(p)) => Some(*p),
             None => Some(self.current),
         }
+    }
+
+    /// The player who must promote a benched creature right now, if any.
+    pub fn promoting(&self) -> Option<PlayerIdx> {
+        if self.winner.is_some() {
+            return None;
+        }
+        self.pending.first().map(|Pending::Promote(p)| *p)
     }
 
     /// Hit points remaining for the creature in `slot`.
     pub fn hp_left(&self, p: PlayerIdx, slot: Slot) -> Option<u32> {
         let ip = self.players[p].slot(slot)?;
-        let hp = self.card(ip.top()).def().creature()?.hp;
+        let hp = self.creature(ip.top())?.hp;
         Some(hp.saturating_sub(ip.damage))
     }
 
@@ -470,17 +521,70 @@ impl BattleState {
     }
 
     /// Whether the active creature of `p` could pay for attack `index`
-    /// (ignores whose turn it is).
+    /// (ignores whose turn it is and special conditions).
     pub fn can_afford_attack(&self, p: PlayerIdx, index: usize) -> bool {
         let Some(active) = &self.players[p].active else {
             return false;
         };
-        let Some(c) = self.card(active.top()).def().creature() else {
+        let Some(c) = self.creature(active.top()) else {
             return false;
         };
         c.attacks
             .get(index)
             .is_some_and(|a| can_pay(a.cost, &self.energy_elements(p, Slot::Active)))
+    }
+
+    /// Damage `base` from an `attacker_element` attack would deal to a
+    /// creature, after weakness (x2) and resistance (-20). Returns
+    /// `(damage, weak, resisted)`.
+    pub fn compute_damage(
+        base: u32,
+        attacker_element: Element,
+        defender: Option<&CreatureDef>,
+    ) -> (u32, bool, bool) {
+        let Some(def) = defender else {
+            return (base, false, false);
+        };
+        if base == 0 {
+            return (0, false, false);
+        }
+        let mut dmg = base;
+        let weak = def.weakness == Some(attacker_element);
+        let resisted = def.resistance == Some(attacker_element);
+        if weak {
+            dmg *= 2;
+        }
+        if resisted {
+            dmg = dmg.saturating_sub(RESISTANCE_REDUCTION);
+        }
+        (dmg, weak, resisted)
+    }
+
+    /// What attack `index` of `p`'s active would do to the opponent's active
+    /// right now, including every bonus. Shared by resolution, the AI and the
+    /// attack buttons so they always agree.
+    pub fn attack_preview(&self, p: PlayerIdx, index: usize) -> Option<DamagePreview> {
+        let me = &self.players[p];
+        let active = me.active.as_ref()?;
+        let creature = self.creature(active.top())?;
+        let attack = creature.attacks.get(index)?;
+        let defender_ip = self.players[opponent_of(p)].active.as_ref();
+        let mut base = attack.damage;
+        match attack.effect {
+            AttackEffect::PerEnergy(n) => base += n * active.energy.len() as u32,
+            AttackEffect::Finisher(n) if defender_ip.is_some_and(|d| d.damage > 0) => base += n,
+            _ => {}
+        }
+        if base > 0 {
+            base += me.damage_bonus;
+        }
+        let defender = defender_ip.and_then(|d| self.creature(d.top()));
+        let (damage, weak, resisted) = Self::compute_damage(base, creature.element, defender);
+        Some(DamagePreview {
+            damage,
+            weak,
+            resisted,
+        })
     }
 
     /// Every action the current actor may legally take.
@@ -490,13 +594,13 @@ impl BattleState {
         };
         let me = &self.players[p];
         let mut candidates = Vec::new();
-        if self.pending.is_some() {
+        if self.promoting().is_some() {
             candidates.extend((0..me.bench.len()).map(|bench| Action::Promote { bench }));
         } else {
             let slots = me.slots();
+            let opp_bench = self.players[opponent_of(p)].bench.len();
             for &card in &me.hand {
                 candidates.push(Action::PlayBasic { card });
-                candidates.push(Action::Pitch { card });
                 candidates.push(Action::PlayTrainer { card, target: None });
                 for &target in &slots {
                     candidates.push(Action::Evolve { card, target });
@@ -506,8 +610,13 @@ impl BattleState {
                         target: Some(target),
                     });
                 }
+                for i in me.bench.len()..opp_bench {
+                    candidates.push(Action::PlayTrainer {
+                        card,
+                        target: Some(Slot::Bench(i)),
+                    });
+                }
             }
-            candidates.extend((0..MARKET_SIZE).map(|slot| Action::Buy { slot }));
             candidates.extend((0..me.bench.len()).map(|bench| Action::Retreat { bench }));
             candidates.extend((0..2).map(|index| Action::Attack { index }));
             candidates.push(Action::EndTurn);
@@ -522,6 +631,7 @@ impl BattleState {
     pub fn validate(&self, action: Action) -> RuleResult {
         let p = self.actor().ok_or(RuleError("The battle is over."))?;
         let me = &self.players[p];
+        let opp = &self.players[opponent_of(p)];
         let in_hand = |card: CardUid| -> RuleResult {
             if me.hand.contains(&card) {
                 Ok(())
@@ -533,7 +643,7 @@ impl BattleState {
             me.slot(slot).ok_or(RuleError("There's no creature there."))
         };
 
-        if self.pending.is_some() && !matches!(action, Action::Promote { .. }) {
+        if self.promoting().is_some() && !matches!(action, Action::Promote { .. }) {
             return Err(RuleError("Choose a benched creature to become active."));
         }
 
@@ -549,17 +659,19 @@ impl BattleState {
             }
             Action::Evolve { card, target } => {
                 in_hand(card)?;
-                let Some(Stage::Stage1(from)) = self.card(card).def().creature().map(|c| c.stage)
-                else {
+                let Some(from) = self.creature(card).and_then(|c| c.stage.evolves_from()) else {
                     return Err(RuleError("That isn't an evolution card."));
                 };
                 let ip = occupied(target)?;
                 if self.card(ip.top()) != from {
                     return Err(RuleError("It doesn't evolve from that creature."));
                 }
+                if self.turn <= 2 {
+                    return Err(RuleError("Nobody can evolve on their first turn."));
+                }
                 if ip.entered_turn == self.turn {
                     return Err(RuleError(
-                        "Creatures can't evolve the turn they enter play.",
+                        "Creatures can't evolve the turn they enter play or evolve.",
                     ));
                 }
             }
@@ -585,51 +697,27 @@ impl BattleState {
                     (Targeting::None, None) => None,
                     (Targeting::OwnCreature, Some(slot)) => Some(occupied(slot)?),
                     (Targeting::OwnBench, Some(slot @ Slot::Bench(_))) => Some(occupied(slot)?),
+                    (Targeting::OpponentBench, Some(slot @ Slot::Bench(_))) => {
+                        Some(opp.slot(slot).ok_or(RuleError(
+                            "Drop that on one of your opponent's benched creatures.",
+                        ))?)
+                    }
                     (Targeting::None, Some(_)) => {
                         return Err(RuleError("That card doesn't take a target."));
                     }
                     (Targeting::OwnBench, _) => {
                         return Err(RuleError("Drop that on one of your benched creatures."));
                     }
+                    (Targeting::OpponentBench, _) => {
+                        return Err(RuleError(
+                            "Drop that on one of your opponent's benched creatures.",
+                        ));
+                    }
                     (Targeting::OwnCreature, None) => {
                         return Err(RuleError("Drop that on one of your creatures."));
                     }
                 };
-                match trainer.effect {
-                    TrainerEffect::Heal(_) if target_ip.is_some_and(|ip| ip.damage == 0) => {
-                        return Err(RuleError("That creature isn't damaged."));
-                    }
-                    TrainerEffect::DiscardOpponentEnergy
-                        if self.players[opponent_of(p)]
-                            .active
-                            .as_ref()
-                            .is_none_or(|a| a.energy.is_empty()) =>
-                    {
-                        return Err(RuleError("The opponent's active has no energy."));
-                    }
-                    TrainerEffect::RecoverEnergy(_)
-                        if !me
-                            .discard
-                            .iter()
-                            .any(|&c| self.card(c).def().energy().is_some()) =>
-                    {
-                        return Err(RuleError("There's no energy in your discard pile."));
-                    }
-                    _ => {}
-                }
-            }
-            Action::Pitch { card } => in_hand(card)?,
-            Action::Buy { slot } => {
-                let card = self
-                    .market
-                    .row
-                    .get(slot)
-                    .copied()
-                    .flatten()
-                    .ok_or(RuleError("That market slot is empty."))?;
-                if me.coins < self.card(card).def().cost {
-                    return Err(RuleError("Not enough coins. Pitch cards to earn more."));
-                }
+                self.validate_trainer(p, trainer.effect, target_ip)?;
             }
             Action::Retreat { bench } => {
                 occupied(Slot::Bench(bench))?;
@@ -637,11 +725,7 @@ impl BattleState {
                     return Err(RuleError("You can only retreat once per turn."));
                 }
                 let active = occupied(Slot::Active)?;
-                let retreat = self
-                    .card(active.top())
-                    .def()
-                    .creature()
-                    .map_or(0, |c| c.retreat);
+                let retreat = self.creature(active.top()).map_or(0, |c| c.retreat);
                 if (active.energy.len() as u32) < retreat {
                     return Err(RuleError("Not enough energy attached to retreat."));
                 }
@@ -652,19 +736,20 @@ impl BattleState {
                 }
                 let active = occupied(Slot::Active)?;
                 let c = self
-                    .card(active.top())
-                    .def()
-                    .creature()
+                    .creature(active.top())
                     .ok_or(RuleError("Not a creature."))?;
                 if index >= c.attacks.len() {
                     return Err(RuleError("No such attack."));
+                }
+                if active.stunned {
+                    return Err(RuleError("Your active creature is stunned this turn."));
                 }
                 if !self.can_afford_attack(p, index) {
                     return Err(RuleError("Not enough energy for that attack."));
                 }
             }
             Action::Promote { bench } => {
-                if self.pending != Some(Pending::Promote(p)) {
+                if self.promoting() != Some(p) {
                     return Err(RuleError("Nothing to promote right now."));
                 }
                 occupied(Slot::Bench(bench))?;
@@ -672,6 +757,83 @@ impl BattleState {
             Action::EndTurn => {}
         }
         Ok(())
+    }
+
+    /// Effect-specific trainer checks, so cards that would do nothing can't
+    /// be wasted.
+    fn validate_trainer(
+        &self,
+        p: PlayerIdx,
+        effect: TrainerEffect,
+        target: Option<&InPlay>,
+    ) -> RuleResult {
+        let me = &self.players[p];
+        let deck_has = |pred: &dyn Fn(CardId) -> bool| me.deck.iter().any(|&c| pred(self.card(c)));
+        let fail = |msg| Err(RuleError(msg));
+        match effect {
+            TrainerEffect::Heal(_) if target.is_some_and(|ip| ip.damage == 0) => {
+                fail("That creature isn't damaged.")
+            }
+            TrainerEffect::Cure(_)
+                if target.is_some_and(|ip| ip.damage == 0 && ip.statuses().is_empty()) =>
+            {
+                fail("That creature is healthy.")
+            }
+            TrainerEffect::HealAll(_)
+                if me
+                    .slots()
+                    .into_iter()
+                    .all(|s| me.slot(s).is_none_or(|ip| ip.damage == 0)) =>
+            {
+                fail("None of your creatures are damaged.")
+            }
+            TrainerEffect::Draw(_) if me.deck.is_empty() => fail("Your deck is empty."),
+            TrainerEffect::DiscardOpponentEnergy
+                if self.players[opponent_of(p)]
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| a.energy.is_empty()) =>
+            {
+                fail("The opponent's active has no energy.")
+            }
+            TrainerEffect::RecoverEnergy(_)
+                if !me
+                    .discard
+                    .iter()
+                    .any(|&c| self.card(c).def().energy().is_some()) =>
+            {
+                fail("There's no energy in your discard pile.")
+            }
+            TrainerEffect::SearchBasic if !deck_has(&|id| id.def().is_basic()) => {
+                fail("There are no basic creatures left in your deck.")
+            }
+            TrainerEffect::SearchEvolution => {
+                let from = target.map(|ip| self.card(ip.top()));
+                if deck_has(&|id| {
+                    id.def()
+                        .creature()
+                        .and_then(|c| c.stage.evolves_from())
+                        .is_some_and(|f| Some(f) == from)
+                }) {
+                    Ok(())
+                } else {
+                    fail("Nothing in your deck evolves from that creature.")
+                }
+            }
+            TrainerEffect::SearchEnergy(_) if !deck_has(&|id| id.def().energy().is_some()) => {
+                fail("There's no energy left in your deck.")
+            }
+            TrainerEffect::Revive => {
+                if me.bench.len() >= BENCH_SIZE {
+                    fail("Your bench is full.")
+                } else if !me.discard.iter().any(|&c| self.is_basic(c)) {
+                    fail("There's no basic creature in your discard pile.")
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Validates and resolves `action` for the current actor.
@@ -699,6 +861,7 @@ impl BattleState {
                 let from = ip.top();
                 ip.stack.push(card);
                 ip.entered_turn = turn;
+                ip.clear_status();
                 self.log(format!(
                     "{} evolved {} into {}!",
                     self.players[p].name,
@@ -741,39 +904,10 @@ impl BattleState {
                 self.players[p].played.push(card);
                 self.resolve_trainer(p, trainer.effect, target, &mut ev);
             }
-            Action::Pitch { card } => {
-                self.take_from_hand(p, card);
-                let me = &mut self.players[p];
-                me.played.push(card);
-                me.coins += PITCH_VALUE;
-                ev.push(Event::Pitched { player: p, card });
-                ev.push(Event::CoinsGained {
-                    player: p,
-                    amount: PITCH_VALUE,
-                });
-            }
-            Action::Buy { slot } => {
-                let card = self.market.row[slot].take().expect("validated");
-                let id = self.card(card);
-                self.market.row[slot] = self.market.deck.pop();
-                let me = &mut self.players[p];
-                me.coins -= id.def().cost;
-                me.discard.push(card);
-                me.bought.push(id);
-                self.log(format!(
-                    "{} bought {}.",
-                    self.players[p].name,
-                    id.def().name
-                ));
-                ev.push(Event::Bought { player: p, card });
-            }
             Action::Retreat { bench } => {
                 let retreat = {
                     let active = self.players[p].active.as_ref().expect("validated");
-                    self.card(active.top())
-                        .def()
-                        .creature()
-                        .map_or(0, |c| c.retreat)
+                    self.creature(active.top()).map_or(0, |c| c.retreat)
                 };
                 let me = &mut self.players[p];
                 me.retreated = true;
@@ -802,7 +936,7 @@ impl BattleState {
                 let ip = me.bench.remove(bench);
                 let card = ip.top();
                 me.active = Some(ip);
-                self.pending = None;
+                self.pending.remove(0);
                 self.log(format!(
                     "{} sent out {}.",
                     self.players[p].name,
@@ -821,27 +955,65 @@ impl BattleState {
         hand.remove(i);
     }
 
+    /// Swaps `p`'s active with a benched creature. The creature leaving the
+    /// active spot loses its special conditions. Returns the new active.
     fn swap_active(&mut self, p: PlayerIdx, bench: usize) -> CardUid {
         let me = &mut self.players[p];
         let active = me.active.as_mut().expect("validated");
         std::mem::swap(active, &mut me.bench[bench]);
-        active.top()
+        me.bench[bench].clear_status();
+        me.active.as_ref().expect("validated").top()
     }
 
-    fn draw(&mut self, p: PlayerIdx, n: usize, ev: &mut Vec<Event>) {
+    /// Draws up to `n` cards. Returns false if the deck ran out first.
+    fn draw(&mut self, p: PlayerIdx, n: usize, ev: &mut Vec<Event>) -> bool {
         for _ in 0..n {
-            if self.players[p].deck.is_empty() {
-                if self.players[p].discard.is_empty() {
-                    return;
-                }
-                let me = &mut self.players[p];
-                me.deck.append(&mut me.discard);
-                me.deck.shuffle(&mut self.rng);
-                ev.push(Event::Shuffled { player: p });
-            }
-            let card = self.players[p].deck.pop().expect("deck was refilled");
+            let Some(card) = self.players[p].deck.pop() else {
+                return false;
+            };
             self.players[p].hand.push(card);
             ev.push(Event::Drew { player: p, card });
+        }
+        true
+    }
+
+    fn shuffle_deck(&mut self, p: PlayerIdx, ev: &mut Vec<Event>) {
+        self.players[p].deck.shuffle(&mut self.rng);
+        ev.push(Event::Shuffled { player: p });
+    }
+
+    /// Moves the topmost deck cards matching `pred` (up to `n`) into the
+    /// hand, then shuffles.
+    fn search(&mut self, p: PlayerIdx, n: u32, pred: impl Fn(CardId) -> bool, ev: &mut Vec<Event>) {
+        for _ in 0..n {
+            let Some(i) = self.players[p]
+                .deck
+                .iter()
+                .rposition(|&c| pred(self.card(c)))
+            else {
+                break;
+            };
+            let card = self.players[p].deck.remove(i);
+            self.players[p].hand.push(card);
+            self.log(format!(
+                "{} found {}.",
+                self.players[p].name,
+                self.name(card)
+            ));
+            ev.push(Event::Searched { player: p, card });
+        }
+        self.shuffle_deck(p, ev);
+    }
+
+    fn heal(&mut self, p: PlayerIdx, slot: Slot, n: u32, ev: &mut Vec<Event>) {
+        let ip = self.players[p].slot_mut(slot).expect("validated");
+        let healed = ip.damage.min(n);
+        ip.damage -= healed;
+        if healed > 0 {
+            ev.push(Event::Healed {
+                card: ip.top(),
+                amount: healed,
+            });
         }
     }
 
@@ -853,32 +1025,29 @@ impl BattleState {
         ev: &mut Vec<Event>,
     ) {
         match effect {
-            TrainerEffect::Heal(n) => {
-                let ip = self.players[p]
-                    .slot_mut(target.expect("validated"))
-                    .expect("validated");
-                let healed = ip.damage.min(n);
-                ip.damage -= healed;
-                ev.push(Event::Healed {
-                    card: ip.top(),
-                    amount: healed,
-                });
+            TrainerEffect::Heal(n) => self.heal(p, target.expect("validated"), n, ev),
+            TrainerEffect::Cure(n) => {
+                let slot = target.expect("validated");
+                self.players[p]
+                    .slot_mut(slot)
+                    .expect("validated")
+                    .clear_status();
+                self.heal(p, slot, n, ev);
             }
-            TrainerEffect::Draw(n) => self.draw(p, n as usize, ev),
-            TrainerEffect::GainCoins(n) => {
-                self.players[p].coins += n;
-                ev.push(Event::CoinsGained {
-                    player: p,
-                    amount: n,
-                });
+            TrainerEffect::HealAll(n) => {
+                for slot in self.players[p].slots() {
+                    self.heal(p, slot, n, ev);
+                }
             }
-            TrainerEffect::CoinsAndDraw(c, d) => {
-                self.players[p].coins += c;
-                ev.push(Event::CoinsGained {
-                    player: p,
-                    amount: c,
-                });
-                self.draw(p, d as usize, ev);
+            TrainerEffect::Draw(n) => {
+                self.draw(p, n as usize, ev);
+            }
+            TrainerEffect::Refresh(n) => {
+                let me = &mut self.players[p];
+                let hand = std::mem::take(&mut me.hand);
+                me.deck.extend(hand);
+                self.shuffle_deck(p, ev);
+                self.draw(p, n as usize, ev);
             }
             TrainerEffect::SwitchActive => {
                 let Some(Slot::Bench(i)) = target else {
@@ -886,6 +1055,19 @@ impl BattleState {
                 };
                 let card = self.swap_active(p, i);
                 ev.push(Event::NewActive { player: p, card });
+            }
+            TrainerEffect::PullOpponent => {
+                let Some(Slot::Bench(i)) = target else {
+                    unreachable!("validated")
+                };
+                let o = opponent_of(p);
+                let card = self.swap_active(o, i);
+                self.log(format!(
+                    "{} dragged {} into the fight!",
+                    self.players[p].name,
+                    self.name(card)
+                ));
+                ev.push(Event::NewActive { player: o, card });
             }
             TrainerEffect::DiscardOpponentEnergy => {
                 let opp = &mut self.players[opponent_of(p)];
@@ -895,61 +1077,92 @@ impl BattleState {
                 ev.push(Event::EnergyDiscarded { card: e });
             }
             TrainerEffect::RecoverEnergy(n) => {
+                self.recover_energy(p, target.expect("validated"), n, ev);
+            }
+            TrainerEffect::SearchBasic => {
+                self.search(p, 1, |id| id.def().is_basic(), ev);
+            }
+            TrainerEffect::SearchEvolution => {
                 let slot = target.expect("validated");
-                for _ in 0..n {
-                    let Some(i) = self.players[p]
-                        .discard
-                        .iter()
-                        .rposition(|&c| self.card(c).def().energy().is_some())
-                    else {
-                        break;
-                    };
-                    let me = &mut self.players[p];
-                    let e = me.discard.remove(i);
-                    let ip = me.slot_mut(slot).expect("validated");
-                    ip.energy.push(e);
-                    ev.push(Event::Attached {
-                        player: p,
-                        card: e,
-                        target: ip.top(),
-                    });
-                }
+                let from = self.card(self.players[p].slot(slot).expect("validated").top());
+                self.search(
+                    p,
+                    1,
+                    |id| id.def().creature().and_then(|c| c.stage.evolves_from()) == Some(from),
+                    ev,
+                );
+            }
+            TrainerEffect::SearchEnergy(n) => {
+                self.search(p, n, |id| id.def().energy().is_some(), ev);
+            }
+            TrainerEffect::DamageBoost(n) => {
+                self.players[p].damage_bonus += n;
+            }
+            TrainerEffect::Revive => {
+                let me = &self.players[p];
+                let i = me
+                    .discard
+                    .iter()
+                    .rposition(|&c| self.is_basic(c))
+                    .expect("validated");
+                let turn = self.turn;
+                let me = &mut self.players[p];
+                let card = me.discard.remove(i);
+                me.bench.push(InPlay::new(card, turn));
+                self.log(format!(
+                    "{} returned {} to the bench.",
+                    self.players[p].name,
+                    self.name(card)
+                ));
+                ev.push(Event::Played { player: p, card });
             }
         }
     }
 
-    /// Damage dealt by `attacker_element` to a defender, before effects.
-    pub fn compute_damage(
-        base: u32,
-        attacker_element: Element,
-        defender: Option<&super::card::CreatureDef>,
-    ) -> (u32, bool, bool) {
-        let Some(def) = defender else {
-            return (base, false, false);
+    /// Attaches up to `n` energy cards from `p`'s discard pile to `slot`.
+    fn recover_energy(&mut self, p: PlayerIdx, slot: Slot, n: u32, ev: &mut Vec<Event>) {
+        for _ in 0..n {
+            let Some(i) = self.players[p]
+                .discard
+                .iter()
+                .rposition(|&c| self.card(c).def().energy().is_some())
+            else {
+                break;
+            };
+            let me = &mut self.players[p];
+            let e = me.discard.remove(i);
+            let ip = me.slot_mut(slot).expect("validated");
+            ip.energy.push(e);
+            ev.push(Event::Attached {
+                player: p,
+                card: e,
+                target: ip.top(),
+            });
+        }
+    }
+
+    fn discard_energy(&mut self, p: PlayerIdx, n: u32, ev: &mut Vec<Event>) {
+        let me = &mut self.players[p];
+        let Some(active) = me.active.as_mut() else {
+            return;
         };
-        if base == 0 {
-            return (0, false, false);
+        for _ in 0..n {
+            if let Some(e) = active.energy.pop() {
+                me.discard.push(e);
+                ev.push(Event::EnergyDiscarded { card: e });
+            }
         }
-        let mut dmg = base;
-        let weak = def.weakness == Some(attacker_element);
-        let resisted = def.resistance == Some(attacker_element);
-        if weak {
-            dmg *= 2;
-        }
-        if resisted {
-            dmg = dmg.saturating_sub(RESISTANCE_REDUCTION);
-        }
-        (dmg, weak, resisted)
     }
 
     fn resolve_attack(&mut self, p: PlayerIdx, index: usize, ev: &mut Vec<Event>) {
         let o = opponent_of(p);
         let attacker = self.players[p].active.as_ref().expect("validated").top();
-        let creature = self.card(attacker).def().creature().expect("validated");
+        let creature = self.creature(attacker).expect("validated");
         let attack = &creature.attacks[index];
+        let preview = self.attack_preview(p, index).expect("validated");
         self.log(format!(
-            "{}'s {} used {}!",
-            self.players[p].name,
+            "{} {} used {}!",
+            possessive(&self.players[p].name),
             self.name(attacker),
             attack.name
         ));
@@ -959,61 +1172,37 @@ impl BattleState {
             attack: attack.name,
         });
 
-        if let Some(def_ip) = self.players[o].active.as_ref() {
+        if let Some(def_ip) = self.players[o].active.as_mut() {
             let defender = def_ip.top();
-            let (dmg, weak, resisted) = Self::compute_damage(
-                attack.damage,
-                creature.element,
-                self.card(defender).def().creature(),
-            );
-            if dmg > 0 || attack.damage > 0 {
-                self.players[o].active.as_mut().expect("checked").damage += dmg;
-                let mut line = format!("{} took {dmg} damage", self.name(defender));
-                if weak {
+            if preview.damage > 0 || attack.damage > 0 {
+                def_ip.damage += preview.damage;
+                let mut line = format!("{} took {} damage", self.name(defender), preview.damage);
+                if preview.weak {
                     line.push_str(" (weakness!)");
                 }
-                if resisted {
+                if preview.resisted {
                     line.push_str(" (resisted)");
                 }
                 line.push('.');
                 self.log(line);
                 ev.push(Event::Damaged {
                     card: defender,
-                    amount: dmg,
-                    weak,
-                    resisted,
+                    amount: preview.damage,
+                    weak: preview.weak,
+                    resisted: preview.resisted,
                 });
             }
         }
 
         match attack.effect {
-            AttackEffect::None => {}
-            AttackEffect::DiscardEnergy(n) => {
-                let me = &mut self.players[p];
-                let active = me.active.as_mut().expect("validated");
-                for _ in 0..n {
-                    if let Some(e) = active.energy.pop() {
-                        me.discard.push(e);
-                        ev.push(Event::EnergyDiscarded { card: e });
-                    }
-                }
+            AttackEffect::None | AttackEffect::PerEnergy(_) | AttackEffect::Finisher(_) => {}
+            AttackEffect::DiscardEnergy(n) => self.discard_energy(p, n, ev),
+            AttackEffect::Disrupt(n) => self.discard_energy(o, n, ev),
+            AttackEffect::HealSelf(n) => self.heal(p, Slot::Active, n, ev),
+            AttackEffect::Draw(n) => {
+                self.draw(p, n as usize, ev);
             }
-            AttackEffect::HealSelf(n) => {
-                let active = self.players[p].active.as_mut().expect("validated");
-                let healed = active.damage.min(n);
-                active.damage -= healed;
-                if healed > 0 {
-                    ev.push(Event::Healed {
-                        card: attacker,
-                        amount: healed,
-                    });
-                }
-            }
-            AttackEffect::Draw(n) => self.draw(p, n as usize, ev),
-            AttackEffect::GainCoins(n) => {
-                self.players[p].banked_coins += n;
-                self.log(format!("{} banked {n} coin(s).", self.players[p].name));
-            }
+            AttackEffect::Recharge(n) => self.recover_energy(p, Slot::Active, n, ev),
             AttackEffect::BenchDamage(n) => {
                 for ip in &mut self.players[o].bench {
                     ip.damage += n;
@@ -1025,19 +1214,46 @@ impl BattleState {
                     });
                 }
             }
+            AttackEffect::Recoil(n) => {
+                let ip = self.players[p].active.as_mut().expect("validated");
+                ip.damage += n;
+                ev.push(Event::Damaged {
+                    card: attacker,
+                    amount: n,
+                    weak: false,
+                    resisted: false,
+                });
+            }
+            AttackEffect::Poison | AttackEffect::Stun => {
+                if let Some(ip) = self.players[o].active.as_mut() {
+                    let status = if attack.effect == AttackEffect::Poison {
+                        ip.poisoned = true;
+                        Status::Poisoned
+                    } else {
+                        ip.stunned = true;
+                        Status::Stunned
+                    };
+                    let card = ip.top();
+                    ev.push(Event::StatusApplied { card, status });
+                }
+            }
         }
 
+        // The defender's knockouts resolve first, so an attacker that knocks
+        // itself out with recoil still wins if that ends the game.
         self.check_knockouts(o, ev);
+        if self.winner.is_none() {
+            self.check_knockouts(p, ev);
+        }
     }
 
     /// Removes knocked-out creatures belonging to `owner`, charges resolve and
     /// decides the winner / pending promotion.
     fn check_knockouts(&mut self, owner: PlayerIdx, ev: &mut Vec<Event>) {
-        let winner = opponent_of(owner);
         let mut active_ko = false;
         for slot in self.players[owner].slots().into_iter().rev() {
             let ip = self.players[owner].slot(slot).expect("listed");
-            let def = self.card(ip.top()).def().creature().expect("creature");
+            let def = self.creature(ip.top()).expect("creature");
             if ip.damage < def.hp {
                 continue;
             }
@@ -1054,8 +1270,8 @@ impl BattleState {
             me.discard.extend(ip.all_cards());
             me.resolve = me.resolve.saturating_sub(value);
             self.log(format!(
-                "{}'s {} was knocked out! (-{value} resolve)",
-                self.players[owner].name,
+                "{} {} was knocked out! (-{value} resolve)",
+                possessive(&self.players[owner].name),
                 self.name(card)
             ));
             ev.push(Event::KnockedOut {
@@ -1066,46 +1282,62 @@ impl BattleState {
         }
 
         let me = &self.players[owner];
-        if me.resolve == 0 || (active_ko && me.bench.is_empty()) {
-            self.declare_winner(winner, ev);
+        if me.resolve == 0 {
+            self.declare_winner(opponent_of(owner), WinReason::Resolve, ev);
+        } else if active_ko && me.bench.is_empty() {
+            self.declare_winner(opponent_of(owner), WinReason::NoCreatures, ev);
         } else if active_ko {
-            self.pending = Some(Pending::Promote(owner));
+            self.pending.push(Pending::Promote(owner));
         }
     }
 
-    fn declare_winner(&mut self, winner: PlayerIdx, ev: &mut Vec<Event>) {
+    fn declare_winner(&mut self, winner: PlayerIdx, reason: WinReason, ev: &mut Vec<Event>) {
         self.winner = Some(winner);
-        self.pending = None;
+        self.win_reason = Some(reason);
+        self.pending.clear();
         self.log(format!("{} wins the battle!", self.players[winner].name));
-        ev.push(Event::GameOver { winner });
+        ev.push(Event::GameOver { winner, reason });
     }
 
-    /// Cleanup (discard hand, draw a fresh hand, reset per-turn limits) and
-    /// pass the turn.
+    /// End of turn: played trainers go to the discard pile, per-turn limits
+    /// reset, poison ticks on the current player's active, and the next
+    /// player starts their turn.
     fn end_turn(&mut self, ev: &mut Vec<Event>) {
         let p = self.current;
         let me = &mut self.players[p];
-        let hand = std::mem::take(&mut me.hand);
         let played = std::mem::take(&mut me.played);
         me.discard.extend(played);
-        me.discard.extend(hand);
-        me.coins = 0;
         me.energy_attached = false;
         me.supporter_played = false;
         me.retreated = false;
-        self.draw(p, HAND_SIZE, ev);
+        me.damage_bonus = 0;
+        // A stun lasts through its owner's next turn, which just ended.
+        if let Some(active) = me.active.as_mut() {
+            active.stunned = false;
+            if active.poisoned {
+                active.damage += POISON_DAMAGE;
+                let card = active.top();
+                self.log(format!(
+                    "{} took {POISON_DAMAGE} poison damage.",
+                    self.name(card)
+                ));
+                ev.push(Event::Damaged {
+                    card,
+                    amount: POISON_DAMAGE,
+                    weak: false,
+                    resisted: false,
+                });
+                if !self.pending.contains(&Pending::Promote(p)) {
+                    self.check_knockouts(p, ev);
+                }
+                if self.winner.is_some() {
+                    return;
+                }
+            }
+        }
 
         self.current = opponent_of(p);
         self.turn += 1;
-        let next = &mut self.players[self.current];
-        next.coins = std::mem::take(&mut next.banked_coins);
-        if next.coins > 0 {
-            ev.push(Event::CoinsGained {
-                player: self.current,
-                amount: next.coins,
-            });
-        }
-
         if self.turn > MAX_TURNS {
             let [a, b] = &self.players;
             let winner = if a.resolve > b.resolve {
@@ -1114,13 +1346,26 @@ impl BattleState {
                 OPPONENT
             };
             self.log("The battle dragged on too long.".to_string());
-            self.declare_winner(winner, ev);
+            self.declare_winner(winner, WinReason::TurnLimit, ev);
             return;
         }
+        self.start_turn(ev);
+    }
+
+    /// The current player draws a card, or loses if their deck is empty.
+    fn start_turn(&mut self, ev: &mut Vec<Event>) {
+        let p = self.current;
         ev.push(Event::TurnStarted {
-            player: self.current,
+            player: p,
             turn: self.turn,
         });
+        if !self.draw(p, 1, ev) {
+            self.log(format!(
+                "{} has no cards left to draw!",
+                self.players[p].name
+            ));
+            self.declare_winner(opponent_of(p), WinReason::DeckOut, ev);
+        }
     }
 }
 
@@ -1130,7 +1375,7 @@ mod tests {
     use CardId::*;
 
     fn battle(human: Vec<CardId>, opp: Vec<CardId>) -> BattleState {
-        BattleState::new(
+        BattleState::with_first(
             Combatant {
                 name: "You".into(),
                 deck: human,
@@ -1141,8 +1386,8 @@ mod tests {
                 deck: opp,
                 resolve: STARTING_RESOLVE,
             },
-            vec![Potion; 8],
             7,
+            HUMAN,
         )
         .0
     }
@@ -1151,37 +1396,83 @@ mod tests {
         b.players[p].hand.iter().copied().find(|&c| b.card(c) == id)
     }
 
+    /// Ends turns until it's `p`'s turn again.
+    fn pass_to(b: &mut BattleState, p: PlayerIdx) {
+        b.apply(Action::EndTurn).unwrap();
+        while b.current != p {
+            b.apply(Action::EndTurn).unwrap();
+        }
+    }
+
     #[test]
     fn setup_places_a_basic_active_and_draws_a_hand() {
         let b = battle(
-            vec![
-                FireEnergy, FireEnergy, Emberkit, FireEnergy, FireEnergy, FireEnergy, Potion,
-            ],
-            vec![
-                WaterEnergy,
-                Puddlefin,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-            ],
+            [vec![Emberkit, Potion, Potion], vec![FireEnergy; 10]].concat(),
+            [vec![Puddlefin, Potion], vec![WaterEnergy; 10]].concat(),
         );
         for p in [HUMAN, OPPONENT] {
             let active = b.players[p].active.as_ref().expect("active");
             assert!(b.is_basic(active.top()));
-            assert_eq!(b.players[p].hand.len(), HAND_SIZE);
         }
-        assert!(b.market.row.iter().all(Option::is_some));
+        // The first player also draws for their first turn.
+        assert_eq!(b.players[HUMAN].hand.len(), HAND_SIZE + 1);
+        assert_eq!(b.players[OPPONENT].hand.len(), HAND_SIZE);
         assert_eq!(b.actor(), Some(HUMAN));
+    }
+
+    #[test]
+    fn random_first_player_is_deterministic_per_seed() {
+        let make = |seed| {
+            BattleState::new(
+                Combatant {
+                    name: "A".into(),
+                    deck: vec![Emberkit; 10],
+                    resolve: 5,
+                },
+                Combatant {
+                    name: "B".into(),
+                    deck: vec![Emberkit; 10],
+                    resolve: 5,
+                },
+                seed,
+            )
+            .0
+            .first
+        };
+        let firsts: Vec<_> = (0..20).map(make).collect();
+        assert_eq!(firsts, (0..20).map(make).collect::<Vec<_>>());
+        assert!(firsts.contains(&HUMAN) && firsts.contains(&OPPONENT));
+    }
+
+    #[test]
+    fn hands_are_kept_and_one_card_is_drawn_per_turn() {
+        let mut b = battle(vec![Emberkit; 12], vec![Puddlefin; 12]);
+        let human_hand = b.players[HUMAN].hand.clone();
+        b.apply(Action::EndTurn).unwrap();
+        assert_eq!(b.players[HUMAN].hand, human_hand, "hand kept");
+        assert_eq!(b.players[OPPONENT].hand.len(), HAND_SIZE + 1);
+        b.apply(Action::EndTurn).unwrap();
+        assert_eq!(b.players[HUMAN].hand.len(), human_hand.len() + 1);
+        assert_eq!(b.turn, 3);
+    }
+
+    #[test]
+    fn drawing_from_an_empty_deck_loses() {
+        // 1 active, 7 in hand, 1 drawn on turn 1. The deck is then empty.
+        let mut b = battle(vec![Emberkit; 1 + HAND_SIZE + 1], vec![Puddlefin; 15]);
+        assert!(b.players[HUMAN].deck.is_empty());
+        pass_to(&mut b, OPPONENT);
+        assert_eq!(b.winner, None);
+        b.apply(Action::EndTurn).unwrap();
+        assert_eq!(b.winner, Some(OPPONENT));
+        assert_eq!(b.win_reason, Some(WinReason::DeckOut));
     }
 
     #[test]
     fn only_one_energy_attachment_per_turn() {
         let mut b = battle(
-            vec![
-                Emberkit, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy,
-            ],
-            vec![Puddlefin; 6],
+            [vec![Emberkit], vec![FireEnergy; 12]].concat(),
+            vec![Puddlefin; 12],
         );
         let hand = b.players[HUMAN].hand.clone();
         b.apply(Action::AttachEnergy {
@@ -1196,51 +1487,6 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err.0, "You've already attached energy this turn.");
-    }
-
-    #[test]
-    fn pitching_funds_purchases_into_discard() {
-        let mut b = battle(
-            vec![
-                Emberkit, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy,
-            ],
-            vec![Puddlefin; 6],
-        );
-        assert!(b.validate(Action::Buy { slot: 0 }).is_err());
-        let hand = b.players[HUMAN].hand.clone();
-        b.apply(Action::Pitch { card: hand[0] }).unwrap();
-        b.apply(Action::Pitch { card: hand[1] }).unwrap();
-        assert_eq!(b.players[HUMAN].coins, 2);
-        let bought = b.market.row[0].unwrap();
-        b.apply(Action::Buy { slot: 0 }).unwrap();
-        assert_eq!(b.players[HUMAN].coins, 0);
-        assert_eq!(b.players[HUMAN].discard.last(), Some(&bought));
-        assert_eq!(b.players[HUMAN].bought, vec![Potion]);
-        assert!(b.market.row[0].is_some(), "market refills");
-    }
-
-    #[test]
-    fn cleanup_discards_hand_and_draws_five() {
-        let mut b = battle(vec![Emberkit; 12], vec![Puddlefin; 12]);
-        let old_hand = b.players[HUMAN].hand.clone();
-        b.apply(Action::EndTurn).unwrap();
-        assert_eq!(b.players[HUMAN].hand.len(), HAND_SIZE);
-        assert!(
-            old_hand
-                .iter()
-                .all(|c| b.players[HUMAN].discard.contains(c))
-        );
-        assert_eq!(b.current, OPPONENT);
-        assert_eq!(b.turn, 2);
-    }
-
-    #[test]
-    fn deck_reshuffles_discard_when_empty() {
-        // 6 cards: 1 active, 5 in hand, 0 in deck.
-        let mut b = battle(vec![Emberkit; 6], vec![Puddlefin; 12]);
-        assert!(b.players[HUMAN].deck.is_empty());
-        b.apply(Action::EndTurn).unwrap();
-        assert_eq!(b.players[HUMAN].hand.len(), HAND_SIZE);
     }
 
     #[test]
@@ -1264,10 +1510,8 @@ mod tests {
     #[test]
     fn first_player_cannot_attack_turn_one() {
         let mut b = battle(
-            vec![
-                Emberkit, FireEnergy, FireEnergy, FireEnergy, FireEnergy, FireEnergy,
-            ],
-            vec![Puddlefin; 6],
+            [vec![Emberkit], vec![FireEnergy; 12]].concat(),
+            vec![Puddlefin; 12],
         );
         let e = b.players[HUMAN].hand[0];
         b.apply(Action::AttachEnergy {
@@ -1281,19 +1525,12 @@ mod tests {
     #[test]
     fn knockout_costs_resolve_and_forces_promotion() {
         let mut b = battle(
-            vec![
-                Puddlefin,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-            ],
-            vec![
-                Emberkit, Emberkit, Emberkit, Emberkit, Emberkit, Emberkit, Emberkit,
-            ],
+            vec![Puddlefin; 1]
+                .into_iter()
+                .chain([WaterEnergy; 9])
+                .collect(),
+            vec![Emberkit; 10],
         );
-        // Opponent benches a backup, then we pass turns while setting up.
         b.apply(Action::EndTurn).unwrap();
         let backup = find_in_hand(&b, OPPONENT, Emberkit).unwrap();
         b.apply(Action::PlayBasic { card: backup }).unwrap();
@@ -1315,15 +1552,8 @@ mod tests {
                 ..
             }
         )));
-        assert!(events.iter().any(|e| matches!(
-            e,
-            Event::KnockedOut {
-                player: OPPONENT,
-                ..
-            }
-        )));
         assert_eq!(b.players[OPPONENT].resolve, STARTING_RESOLVE - 1);
-        assert_eq!(b.pending, Some(Pending::Promote(OPPONENT)));
+        assert_eq!(b.promoting(), Some(OPPONENT));
         assert_eq!(b.legal_actions(), vec![Action::Promote { bench: 0 }]);
         b.apply(Action::Promote { bench: 0 }).unwrap();
         assert!(b.players[OPPONENT].active.is_some());
@@ -1333,18 +1563,13 @@ mod tests {
     #[test]
     fn knocking_out_the_last_creature_wins() {
         let mut b = battle(
-            vec![
-                Puddlefin,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-                WaterEnergy,
-            ],
-            vec![Emberkit; 6],
+            vec![Puddlefin; 1]
+                .into_iter()
+                .chain([WaterEnergy; 9])
+                .collect(),
+            vec![Emberkit; 10],
         );
         b.apply(Action::EndTurn).unwrap();
-        // Opponent's hand is all Emberkit but we don't bench any.
         b.apply(Action::EndTurn).unwrap();
         b.players[OPPONENT].active.as_mut().unwrap().damage = 50;
         let e = find_in_hand(&b, HUMAN, WaterEnergy).unwrap();
@@ -1355,35 +1580,169 @@ mod tests {
         .unwrap();
         b.apply(Action::Attack { index: 0 }).unwrap();
         assert_eq!(b.winner, Some(HUMAN));
+        assert_eq!(b.win_reason, Some(WinReason::NoCreatures));
         assert!(b.legal_actions().is_empty());
     }
 
     #[test]
-    fn evolution_requires_a_turn_in_play() {
+    fn evolution_requires_a_turn_in_play_and_chains_to_stage_two() {
         let mut b = battle(
-            vec![
-                Emberkit, Emberkit, Blazefang, Blazefang, Blazefang, Blazefang, Blazefang,
-            ],
-            vec![Puddlefin; 6],
+            [
+                vec![
+                    Emberkit, Emberkit, Blazefang, Blazefang, Infernadon, Infernadon, Blazefang,
+                ],
+                vec![FireEnergy; 10],
+            ]
+            .concat(),
+            vec![Puddlefin; 15],
         );
-        let basic = find_in_hand(&b, HUMAN, Emberkit);
         let evo = find_in_hand(&b, HUMAN, Blazefang).unwrap();
-        // The setup active entered on turn 0, so it can evolve now.
+        // Nobody evolves on their first turn.
+        assert!(
+            b.validate(Action::Evolve {
+                card: evo,
+                target: Slot::Active
+            })
+            .is_err()
+        );
+        pass_to(&mut b, HUMAN);
+        // The setup active has been in play since setup, so it can evolve now.
         b.apply(Action::Evolve {
             card: evo,
             target: Slot::Active,
         })
         .unwrap();
-        if let Some(basic) = basic {
-            b.apply(Action::PlayBasic { card: basic }).unwrap();
-            let evo2 = find_in_hand(&b, HUMAN, Blazefang).unwrap();
-            assert!(
-                b.validate(Action::Evolve {
-                    card: evo2,
-                    target: Slot::Bench(0)
-                })
-                .is_err()
-            );
+        // ...but not twice in one turn.
+        let stage2s: Vec<CardUid> = b.players[HUMAN]
+            .deck
+            .iter()
+            .copied()
+            .filter(|&c| b.card(c) == Infernadon)
+            .collect();
+        b.players[HUMAN].deck.retain(|c| !stage2s.contains(c));
+        b.players[HUMAN].hand.extend(stage2s);
+        let stage2 = find_in_hand(&b, HUMAN, Infernadon).unwrap();
+        assert!(
+            b.validate(Action::Evolve {
+                card: stage2,
+                target: Slot::Active
+            })
+            .is_err()
+        );
+        pass_to(&mut b, HUMAN);
+        b.apply(Action::Evolve {
+            card: stage2,
+            target: Slot::Active,
+        })
+        .unwrap();
+        let active = b.players[HUMAN].active.as_ref().unwrap();
+        assert_eq!(active.stack.len(), 3);
+        assert_eq!(
+            b.creature(active.top()).unwrap().knockout_value(),
+            3,
+            "stage 2 is worth 3 resolve"
+        );
+    }
+
+    #[test]
+    fn poison_ticks_at_end_of_owners_turn_and_stun_blocks_one_attack() {
+        let mut b = battle(vec![Emberkit; 10], vec![Puddlefin; 10]);
+        b.players[HUMAN].active.as_mut().unwrap().poisoned = true;
+        b.players[HUMAN].active.as_mut().unwrap().stunned = true;
+        b.turn = 3;
+        assert!(
+            b.validate(Action::Attack { index: 0 })
+                .is_err_and(|e| e.0.contains("stunned"))
+        );
+        b.apply(Action::EndTurn).unwrap();
+        let active = b.players[HUMAN].active.as_ref().unwrap();
+        assert_eq!(active.damage, POISON_DAMAGE);
+        assert!(!active.stunned, "stun wears off after its owner's turn");
+        assert!(active.poisoned, "poison stays");
+    }
+
+    #[test]
+    fn retreating_clears_conditions() {
+        let mut b = battle(vec![Voltwisp; 15], vec![Puddlefin; 15]);
+        let backup = find_in_hand(&b, HUMAN, Voltwisp).unwrap();
+        b.apply(Action::PlayBasic { card: backup }).unwrap();
+        b.players[HUMAN].active.as_mut().unwrap().poisoned = true;
+        b.apply(Action::Retreat { bench: 0 }).unwrap();
+        assert!(!b.players[HUMAN].bench[0].poisoned);
+    }
+
+    /// Puts exactly `ids` (one copy each, taken from hand or deck) in `p`'s
+    /// hand; everything else they held goes to the deck.
+    fn set_hand(b: &mut BattleState, p: PlayerIdx, ids: &[CardId]) {
+        let me = &mut b.players[p];
+        let mut pool: Vec<CardUid> = me.hand.drain(..).chain(me.deck.drain(..)).collect();
+        for &id in ids {
+            let i = pool
+                .iter()
+                .position(|&c| b.cards[c.0 as usize] == id)
+                .expect("owned");
+            let c = pool.remove(i);
+            b.players[p].hand.push(c);
         }
+        b.players[p].deck = pool;
+    }
+
+    #[test]
+    fn search_trainers_find_cards_and_gust_pulls_the_bench() {
+        let mut b = battle(
+            vec![
+                Pebblet,
+                TauntingHorn,
+                GrowthCharm,
+                EarthEnergy,
+                EarthEnergy,
+                EarthEnergy,
+                Cragmaw,
+                Potion,
+                EarthEnergy,
+            ],
+            vec![Puddlefin; 10],
+        );
+        assert_eq!(
+            b.card(b.players[HUMAN].active.as_ref().unwrap().top()),
+            Pebblet
+        );
+        set_hand(&mut b, HUMAN, &[GrowthCharm, TauntingHorn]);
+        let charm = find_in_hand(&b, HUMAN, GrowthCharm).unwrap();
+        let events = b
+            .apply(Action::PlayTrainer {
+                card: charm,
+                target: Some(Slot::Active),
+            })
+            .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::Searched { .. })));
+        assert!(find_in_hand(&b, HUMAN, Cragmaw).is_some());
+
+        // Taunting Horn needs an opponent bench creature.
+        let horn = find_in_hand(&b, HUMAN, TauntingHorn).unwrap();
+        let gust = Action::PlayTrainer {
+            card: horn,
+            target: Some(Slot::Bench(0)),
+        };
+        assert!(b.validate(gust).is_err());
+        let extra = b.players[OPPONENT].hand.remove(0);
+        b.players[OPPONENT].bench.push(InPlay::new(extra, 0));
+        let old_active = b.players[OPPONENT].active.as_ref().unwrap().top();
+        assert!(b.legal_actions().contains(&gust));
+        b.apply(gust).unwrap();
+        assert_eq!(b.players[OPPONENT].active.as_ref().unwrap().top(), extra);
+        assert_eq!(b.players[OPPONENT].bench[0].top(), old_active);
+    }
+
+    #[test]
+    fn attack_preview_includes_bonuses() {
+        let mut b = battle(vec![Sparkit; 10], vec![Pebblet; 10]);
+        let active = b.players[HUMAN].active.as_mut().unwrap();
+        // Three energy: Overload does 20 + 3 * 10. Pebblet resists Lightning.
+        let energy: Vec<CardUid> = b.players[HUMAN].hand.drain(..3).collect();
+        active.energy.extend(energy);
+        assert_eq!(b.attack_preview(HUMAN, 1).unwrap().damage, 50 - 20);
+        b.players[HUMAN].damage_bonus = 20;
+        assert_eq!(b.attack_preview(HUMAN, 1).unwrap().damage, 70 - 20);
     }
 }

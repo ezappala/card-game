@@ -3,7 +3,7 @@
 //! Cards are hit-tested against their *animated* position ([`Motion`]),
 //! respecting rotation and scale, and the topmost card wins. Input only
 //! produces [`CardEvents`]; turning those into game actions is up to the
-//! screen that owns the cards (battle or reward).
+//! screen that owns the cards (battle, deck picker or deck builder).
 
 use bevy::{prelude::*, window::PrimaryWindow};
 
