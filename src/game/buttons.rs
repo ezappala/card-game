@@ -1,4 +1,4 @@
-//! Chunky in-world buttons (End Turn, attacks, menus).
+//! Chunky in-world buttons (End Turn, attacks, menus, the deck builder).
 //!
 //! They live in world space with the cards, so they scale with the table and
 //! share the same pointer handling. Hovering pops them up; pressing squishes.
@@ -11,7 +11,7 @@ use super::{
     shapes::Shapes,
     style::{BUTTON_DISABLED, PAPER, SHADOW, text2d},
 };
-use crate::audio::sound_effect;
+use crate::{audio::sound_effect, rules::card::CardId};
 
 pub(super) fn plugin(app: &mut App) {
     app.init_resource::<ButtonHover>();
@@ -36,6 +36,17 @@ pub enum ButtonAction {
     ToTitle,
     /// Flip a deck shelf page by this many pages.
     ShelfPage(i32),
+    /// Deck builder: show only cards matching this filter index.
+    Filter(usize),
+    /// Deck builder: flip the collection by this many pages.
+    Page(i32),
+    /// Deck builder: take one copy of this card out of the deck.
+    RemoveCard(CardId),
+    Rename,
+    Save,
+    Delete,
+    /// Deck builder: back to the deck shelf.
+    Back,
 }
 
 #[derive(Component, Debug, Clone)]
@@ -71,6 +82,20 @@ pub fn spawn_button(
     size: Vec2,
     color: Color,
 ) -> Entity {
+    spawn_button_text(commands, shapes, action, label, pos, size, color, 11.0)
+}
+
+/// Like [`spawn_button`] with a custom label size.
+pub fn spawn_button_text(
+    commands: &mut Commands,
+    shapes: &Shapes,
+    action: ButtonAction,
+    label: impl Into<String>,
+    pos: Vec2,
+    size: Vec2,
+    color: Color,
+    text_size: f32,
+) -> Entity {
     let root = commands
         .spawn((
             Name::new("Button"),
@@ -92,7 +117,13 @@ pub fn spawn_button(
         .id();
     commands.spawn((
         ButtonLabel,
-        text2d(label, 11.0, PAPER, Anchor::CENTER, Vec3::new(0.0, 0.0, 0.2)),
+        text2d(
+            label,
+            text_size,
+            PAPER,
+            Anchor::CENTER,
+            Vec3::new(0.0, 0.0, 0.2),
+        ),
         ChildOf(root),
     ));
     commands.entity(root).insert(WorldButton {

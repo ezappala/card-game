@@ -319,6 +319,27 @@ pub fn spawn_popup(
     size: f32,
     lifetime: f32,
 ) {
+    spawn_popup_in(
+        commands,
+        text,
+        pos,
+        color,
+        size,
+        lifetime,
+        DespawnOnExit(RunPhase::Battle),
+    );
+}
+
+/// Like [`spawn_popup`], despawned with `scope` instead of the battle.
+pub fn spawn_popup_in(
+    commands: &mut Commands,
+    text: impl Into<String>,
+    pos: Vec2,
+    color: Color,
+    size: f32,
+    lifetime: f32,
+    scope: impl Component,
+) {
     commands.spawn((
         text2d(text, size, color, Anchor::CENTER, pos.extend(980.0)),
         Text2dShadow {
@@ -331,7 +352,7 @@ pub fn spawn_popup(
             velocity: Vec2::new(0.0, 40.0),
             color,
         },
-        DespawnOnExit(RunPhase::Battle),
+        scope,
     ));
 }
 

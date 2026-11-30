@@ -2,7 +2,12 @@
 
 use bevy::prelude::*;
 
-use crate::{asset_tracking::ResourceHandles, menus::Menu, screens::Screen, theme::widget};
+use crate::{
+    asset_tracking::ResourceHandles,
+    menus::Menu,
+    screens::{AfterLoading, Screen},
+    theme::widget,
+};
 
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(OnEnter(Menu::Main), spawn_main_menu.spawn());
@@ -16,6 +21,8 @@ fn spawn_main_menu() -> impl Scene {
         Children [
             @widget::button("Play", enter_loading_or_gameplay_screen)
             --
+            @widget::button("Deck Builder", enter_deck_builder)
+            --
             @widget::button("Settings", open_settings_menu)
             --
             @widget::button("Credits", open_credits_menu)
@@ -27,12 +34,43 @@ fn spawn_main_menu() -> impl Scene {
 
 fn enter_loading_or_gameplay_screen(
     _: On<PointerClick>,
+    mut commands: Commands,
     resource_handles: Res<ResourceHandles>,
     mut next_screen: ResMut<NextState<Screen>>,
 ) {
+    go_to(
+        &mut commands,
+        &resource_handles,
+        &mut next_screen,
+        Screen::Gameplay,
+    );
+}
+
+fn enter_deck_builder(
+    _: On<PointerClick>,
+    mut commands: Commands,
+    resource_handles: Res<ResourceHandles>,
+    mut next_screen: ResMut<NextState<Screen>>,
+) {
+    go_to(
+        &mut commands,
+        &resource_handles,
+        &mut next_screen,
+        Screen::Decks,
+    );
+}
+
+/// Goes to `screen`, through the loading screen if assets aren't ready yet.
+fn go_to(
+    commands: &mut Commands,
+    resource_handles: &ResourceHandles,
+    next_screen: &mut NextState<Screen>,
+    screen: Screen,
+) {
     if resource_handles.is_all_done() {
-        next_screen.set(Screen::Gameplay);
+        next_screen.set(screen);
     } else {
+        commands.insert_resource(AfterLoading(screen));
         next_screen.set(Screen::Loading);
     }
 }

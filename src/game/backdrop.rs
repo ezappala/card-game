@@ -15,11 +15,12 @@ use crate::{AppSystems, rules::battle::HUMAN, screens::Screen};
 pub(super) fn plugin(app: &mut App) {
     app.init_resource::<Mood>();
     app.add_systems(OnEnter(Screen::Gameplay), spawn_backdrop);
+    app.add_systems(OnEnter(Screen::Decks), spawn_backdrop);
     app.add_systems(
         Update,
         animate_backdrop
             .in_set(AppSystems::Update)
-            .run_if(in_state(Screen::Gameplay)),
+            .run_if(in_state(Screen::Gameplay).or_else(in_state(Screen::Decks))),
     );
 }
 
@@ -72,20 +73,26 @@ struct Glow {
     index: usize,
 }
 
-fn spawn_backdrop(mut commands: Commands, shapes: Res<Shapes>, mut mood: ResMut<Mood>) {
+fn spawn_backdrop(
+    mut commands: Commands,
+    shapes: Res<Shapes>,
+    screen: Res<State<Screen>>,
+    mut mood: ResMut<Mood>,
+) {
     *mood = Mood::default();
+    let scope = DespawnOnExit(*screen.get());
     commands.spawn((
         TableFill,
         Sprite::from_color(style::TABLE_PLAYER, Vec2::new(4000.0, 4000.0)),
         Transform::from_xyz(0.0, 0.0, -20.0),
-        DespawnOnExit(Screen::Gameplay),
+        scope.clone(),
     ));
     for index in 0..GLOWS {
         commands.spawn((
             Glow { index },
             shapes.glow(GLOW_DIAMETER, style::GLOW_PLAYER.with_alpha(0.0)),
             Transform::from_xyz(0.0, PLAYER_EDGE_Y, -15.0 + index as f32 * 0.1),
-            DespawnOnExit(Screen::Gameplay),
+            scope.clone(),
         ));
     }
 }

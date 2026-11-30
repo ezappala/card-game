@@ -7,6 +7,7 @@
 mod anim;
 mod backdrop;
 pub(crate) mod board;
+mod builder;
 mod buttons;
 mod card_view;
 mod gauntlet;
@@ -44,7 +45,7 @@ pub(super) fn plugin(app: &mut App) {
             .chain()
             .in_set(AppSystems::Update)
             .in_set(PausableSystems)
-            .run_if(in_state(Screen::Gameplay)),
+            .run_if(in_state(Screen::Gameplay).or_else(in_state(Screen::Decks))),
     );
 
     app.add_plugins((
@@ -59,6 +60,7 @@ pub(super) fn plugin(app: &mut App) {
         library::plugin,
         shelf::plugin,
         gauntlet::plugin,
+        builder::plugin,
     ));
 
     app.add_systems(PostStartup, configure_camera);

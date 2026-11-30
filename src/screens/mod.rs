@@ -26,4 +26,10 @@ pub enum Screen {
     Title,
     Loading,
     Gameplay,
+    /// The deck builder.
+    Decks,
 }
+
+/// Where the loading screen goes once assets are ready.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct AfterLoading(pub Screen);
