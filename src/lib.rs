@@ -1,11 +1,15 @@
 //! # Card Game: design document
 //!
-//! This is a trading-card game that takes a lot of inspiration from the
+//! This is a trading card game that takes a lot of inspiration from the
 //! Pokemon Trading Card Game (PTCG), but aims to improve upon its lackluster
-//! rules (e.g., prize cards). It is also a deckbuilding game: *within* a
-//! battle you buy cards from a shared market like Dominion, and *across*
-//! battles your deck grows through a Slay the Spire-style run. The
-//! presentation borrows Balatro's tactile, springy card animation.
+//! rules (e.g., prize cards). Players build their own 30-card decks from a
+//! shared card pool and take them through a gauntlet of AI opponents ending
+//! in a boss. The presentation borrows Balatro's tactile, springy card
+//! animation.
+//!
+//! The long-term direction is a "real" TCG: opening packs, a personal
+//! collection, trading and sharing cards. For now every player owns every
+//! card in unlimited supply; the deck rules are the only limit.
 //!
 //! This comment is the single source of truth for the design. Keep it up to
 //! date when rules, structure or architecture change. Exact card numbers live
@@ -16,73 +20,83 @@
 //! 1. [Running the game](#running-the-game)
 //! 2. [Rules of a battle](#rules-of-a-battle)
 //! 3. [Deviations from the PTCG, and why](#deviations-from-the-ptcg-and-why)
-//! 4. [Run structure](#run-structure-slay-the-spire-layer)
-//! 5. [Card pool](#card-pool)
-//! 6. [Architecture](#architecture)
-//! 7. [Presentation and animation](#presentation-and-animation-balatro-layer)
-//! 8. [Input](#input)
-//! 9. [AI](#ai)
-//! 10. [Balance and tooling](#balance-and-tooling)
-//! 11. [Known gaps and roadmap](#known-gaps-and-roadmap)
+//! 4. [Decks](#decks)
+//! 5. [The gauntlet](#the-gauntlet)
+//! 6. [Card pool](#card-pool)
+//! 7. [Architecture](#architecture)
+//! 8. [Presentation and animation](#presentation-and-animation-balatro-layer)
+//! 9. [Input](#input)
+//! 10. [AI](#ai)
+//! 11. [Balance and tooling](#balance-and-tooling)
+//! 12. [Known gaps and roadmap](#known-gaps-and-roadmap)
 //!
 //! ## Running the game
 //!
-//! `cargo run` starts at the splash screen, then the title menu, then *Play*
-//! starts a run. In dev builds (the default `dev_native` feature) two
-//! environment switches help with testing:
+//! `cargo run` starts at the splash screen, then the title menu. *Play*
+//! opens the deck picker and then the gauntlet; *Deck Builder* opens the deck
+//! builder. In dev builds (the default `dev_native` feature) environment
+//! switches help with testing:
 //!
-//! - `CARD_GAME_SKIP_TITLE=1` jumps from the title straight into a run.
-//! - `CARD_GAME_AUTOPLAY=1` lets the AI play your side too, and auto-picks
-//!   rewards, so whole runs can be watched or soak-tested hands-free.
+//! - `CARD_GAME_SKIP_TITLE=1` jumps from the title straight to the deck
+//!   picker. `=decks` opens the deck builder instead, and `=edit` opens the
+//!   deck editor on a copy of a prebuilt deck (useful for screenshots, since
+//!   clicks can't be scripted).
+//! - `CARD_GAME_AUTOPLAY=1` picks a random prebuilt deck, lets the AI play
+//!   your side too and clicks through the between-battle screens, so whole
+//!   gauntlets can be watched or soak-tested hands-free.
 //!
-//! `P`/`Esc` pauses (template behavior). The backquote key toggles the UI
-//! debug overlay in dev builds.
+//! In every build, `CARD_GAME_DATA_DIR` overrides where saved decks live
+//! (see [Saving](#saving)); point it at a scratch directory when testing.
+//!
+//! `P`/`Esc` pauses during gameplay (template behavior). The backquote key
+//! toggles the UI debug overlay in dev builds.
 //!
 //! ## Rules of a battle
 //!
-//! Two players: you (always player 0, always first) and an AI opponent.
+//! Two players: you (always player 0) and an AI opponent. Who goes first is
+//! decided at random (seeded, so battles replay deterministically).
 //!
 //! ### Zones
 //!
 //! Each player has a **deck**, **hand**, **discard pile**, a **played** area
-//! (trainers played and cards pitched this turn), one **active** creature and
-//! up to [`BENCH_SIZE`](rules::battle::BENCH_SIZE) (3) **benched** creatures.
-//! Energy cards attach to creatures; evolution cards stack on top of the
-//! creature they evolve from. Both players share a **market**: a face-up row
-//! of [`MARKET_SIZE`](rules::battle::MARKET_SIZE) (5) cards refilled from a
-//! shuffled market deck.
+//! (trainers played this turn, shown on the table until the turn ends), one
+//! **active** creature and up to [`BENCH_SIZE`](rules::battle::BENCH_SIZE)
+//! (3) **benched** creatures. Energy cards attach to creatures; evolution
+//! cards stack on top of the creature they evolve from.
 //!
 //! ### Winning: resolve instead of prize cards
 //!
 //! Each player has **resolve**. When one of your creatures is knocked out
 //! (damage >= its HP) you lose resolve equal to its knockout value: 1 for a
-//! basic, 2 for a stage 1. At 0 resolve you lose. You also lose if your active
-//! creature is knocked out and you have no benched creature to promote. You
-//! start every battle with [`STARTING_RESOLVE`](rules::battle::STARTING_RESOLVE)
-//! (5); opponents' resolve is set per encounter (3 / 4 / 4).
+//! basic, 2 for a stage 1, 3 for a stage 2. You lose when:
+//!
+//! - your resolve reaches 0,
+//! - your active creature is knocked out and you have no benched creature to
+//!   promote, or
+//! - you must draw at the start of your turn and your deck is empty.
+//!
+//! You start every battle with [`STARTING_RESOLVE`](rules::battle::STARTING_RESOLVE)
+//! (5); opponents' resolve is set per encounter (3 to 6).
 //!
 //! ### Setup
 //!
 //! Each player shuffles their deck, then reveals from the top until a basic
-//! creature is found; it becomes the active creature (**no mulligans**). The
-//! market deck is shuffled and five cards are turned face up. Each player
-//! draws [`HAND_SIZE`](rules::battle::HAND_SIZE) (5).
+//! creature is found; it becomes the active creature (**no mulligans**). Each
+//! player then draws [`HAND_SIZE`](rules::battle::HAND_SIZE) (7).
 //!
 //! ### A turn
 //!
-//! During your turn you may, in any order and as often as allowed:
+//! Draw a card (every turn, including the first player's first). Then, in any
+//! order and as often as allowed:
 //!
 //! - **Bench** a basic creature from hand (bench has 3 slots).
-//! - **Evolve** a creature with a stage-1 card from hand. Not on the turn the
-//!   creature entered play or last evolved. Damage carries over.
+//! - **Evolve** a creature with a card from hand that evolves from it (basic
+//!   to stage 1, stage 1 to stage 2). Not during either player's first turn,
+//!   and not on the turn the creature entered play or last evolved. Damage
+//!   carries over; special conditions are removed.
 //! - **Attach one energy** card from hand to any of your creatures (once per
 //!   turn).
 //! - **Play trainers**: any number of *Items*, at most one *Supporter*.
-//! - **Pitch** any card from hand into the played area for 1 coin
-//!   ([`PITCH_VALUE`](rules::card::PITCH_VALUE)).
-//! - **Buy** a face-up market card if you have enough coins. Bought cards go
-//!   to your discard pile (Dominion-style), so you'll draw them later this
-//!   battle, and they join your run deck if you win.
 //! - **Retreat** once per turn: discard energy equal to the active creature's
 //!   retreat cost and swap it with a benched creature.
 //! - **Attack** with your active creature if its attached energy pays the
@@ -90,14 +104,13 @@
 //!   attack on turn 1.
 //! - **End turn.**
 //!
-//! **Cleanup** (end of every turn, Dominion-style): your played area and your
-//! entire remaining hand go to the discard pile, coins reset to 0, and you
-//! draw 5. Whenever you need to draw from an empty deck, shuffle your discard
-//! pile into a new deck. You therefore never deck out, and unused cards are
-//! wasted, which is what makes pitching leftovers for coins attractive.
+//! Your hand is kept between turns and has no size limit. At the end of your
+//! turn your played trainers go to the discard pile, and poison ticks on your
+//! active creature.
 //!
 //! If your active creature is knocked out and you still have benched
-//! creatures, you must **promote** one before doing anything else.
+//! creatures, you must **promote** one before anything else happens. If both
+//! players must promote (recoil plus a knockout), they do so in order.
 //!
 //! ### Energy and costs
 //!
@@ -116,88 +129,173 @@
 //!
 //! ```text
 //! Fire -> Grass -> Earth -> Lightning -> Water -> Fire     (A -> B: A hits B for x2)
-//! Neutral creatures are weak to Earth.
+//! Neutral creatures are weak to Earth (Wanderwing, a flyer, to Lightning).
 //! ```
+//!
+//! Neutral creatures never hit a weakness, so they get somewhat more raw
+//! damage for their cost than typed ones.
+//!
+//! ### Special conditions
+//!
+//! Only the active creature can have them, and they're removed when it moves
+//! to the bench (retreat, Switch, Taunting Horn), evolves, or is cured
+//! (Remedy). There are no coin flips.
+//!
+//! - **Poisoned**: takes [`POISON_DAMAGE`](rules::battle::POISON_DAMAGE)
+//!   (20) at the end of its owner's turn, until removed.
+//! - **Stunned**: can't attack during its owner's next turn (it may still
+//!   retreat). Wears off at the end of that turn.
 //!
 //! ### Attack effects
 //!
-//! Discard N energy from the attacker, heal the attacker, draw cards, **bank**
-//! coins (added at the start of your next turn, since attacking ends this
-//! one), and damage every enemy benched creature.
+//! Discard N energy from the attacker, heal the attacker, draw cards, damage
+//! every enemy benched creature, poison, stun, recoil (the attacker takes
+//! damage), +N per energy on the attacker, +N if the defender is already
+//! damaged, attach energy from your discard pile to the attacker, and discard
+//! energy from the defender. Damage bonuses apply before weakness and
+//! resistance. [`BattleState::attack_preview`](rules::battle::BattleState::attack_preview)
+//! computes final damage for resolution, the AI and the attack buttons alike.
 //!
 //! ### Trainer effects
 //!
-//! Heal a creature, draw cards, gain coins, switch active with bench for free,
-//! discard an energy from the opponent's active, gain coins and draw, and
-//! attach energy from your discard pile.
+//! Heal a creature; cure and heal; heal every creature; draw; shuffle your
+//! hand into your deck and draw 5; switch your active with a benched creature;
+//! pull an opponent's benched creature into their active spot; discard an
+//! energy from the opponent's active; attach energy from your discard pile;
+//! search your deck for a basic creature, an evolution of a chosen creature,
+//! or basic energy; +20 damage this turn; put a basic creature from your
+//! discard pile onto your bench. Searches take the first match from the top
+//! of the deck (there's no card picker yet) and then shuffle. A trainer whose
+//! effect would do nothing (healing an undamaged creature, searching for a
+//! card that isn't there) can't be played.
 //!
 //! ### Turn limit
 //!
 //! A safety valve: after [`MAX_TURNS`](rules::battle::MAX_TURNS) (80) turns the
-//! player with more resolve wins (ties go to the opponent). It should never
-//! matter in practice.
+//! player with more resolve wins (ties go to the opponent). It never triggers
+//! in AI simulations.
 //!
 //! ## Deviations from the PTCG, and why
 //!
 //! | PTCG rule | Here | Why |
 //! |---|---|---|
-//! | 6 prize cards, take 1-2 per KO | **Resolve** pool, lose 1-2 per KO | Prize cards can lock key cards away at random. Resolve keeps the "bigger creatures are worth more" pacing without the luck. |
+//! | 6 prize cards, take 1-2 per KO | **Resolve** pool, lose 1-3 per KO | Prize cards can lock key cards away at random. Resolve keeps the "bigger creatures are worth more" pacing without the luck. |
 //! | Mulligan until you have a basic | Reveal to the first basic; it starts active | Mulligans are slow and swingy. |
-//! | Keep your hand; draw 1 per turn | **Discard hand, draw 5** at cleanup | The deckbuilder core loop: every turn is a fresh hand and every card in the deck matters. |
-//! | Deck out = loss | Discard reshuffles into deck | Decks are small and cycle; deck size is a strategy choice, not a clock. |
-//! | Fixed 60-card decks | Start with 12-13 cards, grow during a run | Deckbuilding is the progression. |
-//! | No in-game economy | **Pitch** for coins, **buy** from a shared market | Gives every dead card a use and creates a tempo-vs-growth trade-off. |
-//! | Trainers go to discard immediately | Trainers and pitched cards sit in a **played** area until cleanup | Prevents infinite draw loops in thin decks (a draw card could otherwise reshuffle and redraw itself). Same reason Dominion has an in-play area. |
-//! | Special conditions, abilities, tools, stadiums, stage 2 | Not yet | Barebones scope; see roadmap. |
+//! | 60-card decks, 4 copies, 7-card hand | **30-card** decks, **3 copies**, 7-card hand | Shorter games and smaller decks to build; the same proportions as the PTCG. |
+//! | Bench of 5 | Bench of 3 | Fits the table layout; keeps boards readable. |
+//! | Coin flips (paralysis, sleep, confusion) | Deterministic **stun** and **poison** only | Fewer feel-bad random swings, in the same spirit as resolve. |
+//! | Searches let you pick any matching card | Take the first match from the top | No card-picker UI yet. |
+//! | Abilities, tools, stadiums, special energy | Not yet | Barebones scope; see roadmap. |
 //!
-//! Kept from the PTCG: active plus bench, one energy attachment per turn, one
-//! supporter per turn, typed and colorless costs, weakness and resistance,
-//! evolution timing, retreat costs, attacking ends the turn, first player
-//! can't attack on turn 1.
+//! Kept from the PTCG: active plus bench, draw a card per turn, decking out
+//! loses, one energy attachment per turn, one supporter per turn, typed and
+//! colorless costs, weakness and resistance, basic/stage 1/stage 2
+//! evolution and its timing rules, retreat costs, attacking ends the turn,
+//! the first player can't attack on turn 1.
 //!
-//! ## Run structure (Slay the Spire layer)
+//! ## Decks
 //!
-//! A run ([`rules::run::RunState`]) is a fixed sequence of
-//! [`ENCOUNTERS`](rules::run::ENCOUNTERS):
+//! A legal deck ([`rules::deck::Deck`]) has exactly
+//! [`DECK_SIZE`](rules::deck::DECK_SIZE) (30) cards, at most
+//! [`MAX_COPIES`](rules::deck::MAX_COPIES) (3) of any card except basic
+//! energy (unlimited), and at least one basic creature. Decks are stored
+//! sorted in collection order; a deck's *cover* (shown on its box) is its
+//! highest-stage creature.
+//!
+//! ### Prebuilt decks
+//!
+//! Six decks ([`rules::deck::PREBUILT`]) are available to everyone, to play
+//! as-is or to copy and edit. They double as test decks for the balance
+//! reports. Each is built around one element with full evolution lines:
+//!
+//! | Deck | Element | Plan |
+//! |---|---|---|
+//! | Blaze Rush | Fire | Hit hard and fast; burn energy for big attacks. |
+//! | Tidal Guard | Water | Stun, heal, strip the foe's energy. |
+//! | Overgrowth | Grass | Poison, then finish damaged targets; outlast. |
+//! | Storm Surge | Lightning | Fragile; stuns and scales with energy. |
+//! | Bedrock | Earth | Huge health and brutal finishers. |
+//! | Wild Pack | Neutral | Runs on any energy; no weakness to exploit, few to fear. |
+//!
+//! ### The deck builder
+//!
+//! *Deck Builder* on the title screen opens a shelf of deck boxes: *New
+//! deck*, your saved decks, then the prebuilt decks (which open as an unsaved
+//! copy). The editor shows the whole collection on the left, filterable by
+//! element, trainers or energy and paged 21 at a time; clicking a card adds a
+//! copy. The deck list on the right shows each card's count; clicking a row
+//! removes a copy. The panel shows what's still needed for the deck to be
+//! legal. *Rename* types a new name (Enter or Done to finish), *Save* writes
+//! it, *Back* returns to the shelf (asking for a second click if there are
+//! unsaved changes) and *Delete* removes a saved deck (also a second click).
+//! Decks that aren't legal yet can still be saved, but can't be picked for
+//! the gauntlet.
+//!
+//! ### Saving
+//!
+//! Saved decks are plain text ([`rules::deck::to_text`]), one block per deck
+//! listing `count key` lines, where the key is the card's name lowercased
+//! with only letters and digits ([`CardId::key`](rules::card::CardId::key)).
+//! Unknown cards are skipped when loading. **Renaming a card drops it from
+//! saved decks**; add a key alias if that ever matters. Native builds write
+//! `decks.txt` in `$XDG_DATA_HOME/card-game` (or `~/.local/share/card-game`,
+//! `~/Library/Application Support/card-game` on macOS, `%APPDATA%\card-game`
+//! on Windows), via a temp file and rename. Web builds use `localStorage`
+//! (`card-game/decks.txt`). See `save.rs`.
+//!
+//! ## The gauntlet
+//!
+//! *Play* opens the deck picker: every legal deck (yours first, then the
+//! prebuilt ones) as a box. The chosen deck is used, unchanged, for a fixed
+//! ladder of [`ENCOUNTERS`](rules::run::ENCOUNTERS) ([`rules::run::RunState`]):
 //!
 //! | # | Opponent | Deck | Resolve | Role |
 //! |---|---|---|---|---|
-//! | 1 | Grove Keeper | Grass | 3 | Tutorial fight, weak to your Fire |
-//! | 2 | Storm Tinkerer | Lightning + Neutral | 4 | Neutral matchup, coin tricks, Sabotage |
-//! | 3 | Tide Warden | Water + Neutral | 4 | Boss; hits your Fire for double |
+//! | 1 | Grove Keeper | Grass + a little Neutral, no stage 2 | 3 | Gentle opener |
+//! | 2 | Cinder Duelist | Fire, two stage-2 lines | 4 | Big hits, burns energy |
+//! | 3 | Storm Tinkerer | Lightning + Neutral | 4 | Stuns, Sabotage |
+//! | 4 | Quarry Baron | Earth + Grizzlord | 5 | Walls of HP, Battle Cry |
+//! | 5 | The Tempest Queen (boss) | Water + Lightning | 6 | Covers its own weaknesses |
 //!
-//! You start with a Fire starter deck (13 cards: 3 Emberkit, Blazefang,
-//! Scamperpup, 6 Fire Energy, Potion, Coin Purse).
+//! Before each battle an interlude screen previews the opponent (cover card,
+//! flavor text with a hint at its weakness, resolve). Winning moves to the
+//! next opponent; beating the boss clears the gauntlet. Losing offers
+//! **Retry battle** (same opponent, new shuffle), **Change deck** (back to the
+//! picker, starting over) or the title screen. Opponent decks are ordinary
+//! legal decks, so they could be offered as prebuilt decks later.
 //!
-//! After each **victory**:
-//! 1. every card you **bought** during that battle is added to your deck, and
-//! 2. you **draft** one of three random non-energy cards, or **skip** to keep
-//!    the deck lean.
-//!
-//! A **defeat** ends the run. Beating all three encounters wins it. The boss is
-//! designed as a deckbuilding check: a pure Fire deck is weak to it, so you
-//! are nudged to draft and buy Lightning creatures and energy along the way.
-//!
-//! Opponents use fixed decks each battle; what they buy in the market does not
-//! persist.
+//! Because weakness doubles damage, a mono-element deck has some lopsided
+//! matchups somewhere on the ladder. That is intended: it rewards building
+//! decks with a second element or answers to the boss's two types.
 //!
 //! ## Card pool
 //!
-//! 25 designs ([`rules::card::CardId`]): 12 creatures (a basic and stage-1
-//! line for each of the five elements, plus two Neutral basics), 5 basic
-//! energies, and 8 trainers (5 items, 3 supporters). Every card has a market
-//! **cost** (1-6 coins).
+//! 55 designs ([`rules::card::CardId`]):
+//!
+//! - **35 creatures.** Each element has a basic -> stage 1 -> stage 2 line, a
+//!   basic -> stage 1 line and a big basic (100-120 HP, slow, worth only 1
+//!   resolve). Neutral has a basic -> stage 1 line and three basics.
+//! - **5 basic energies.**
+//! - **15 trainers**: 10 items (Potion, Remedy, Quick Draw, Switch, Sabotage,
+//!   Trail Map, Growth Charm, Energy Pouch, Battle Cry, Second Wind) and 5
+//!   supporters (Field Researcher, Fresh Start, Taunting Horn, Energy
+//!   Recycler, Field Medic).
 //!
 //! Design roles:
-//! - Basics (60-80 HP) have a cheap poke and a 2-energy attack.
-//! - Stage 1s (100-140 HP) have a mid attack and a 3-4 energy finisher, often
-//!   with a drawback (discarding energy) or splash (bench damage).
-//! - Neutral creatures fit any deck but have no type advantage.
-//! - Economy cards (Coin Purse, Merchant, Voltwisp's *Spark Hunt*,
-//!   Hoardling's *Pickpocket*) convert tempo into deck growth.
+//! - Basics (50-80 HP) have a cheap poke and a 2-energy attack.
+//! - Stage 1s (90-120 HP) have a mid attack and a 3-4 energy finisher, often
+//!   with a drawback (discarding energy, recoil) or a rider (bench damage,
+//!   poison, stun).
+//! - Stage 2s (140-180 HP) hit for 140-160 with 4 energy, but cost 3 resolve
+//!   when knocked out.
+//! - Element identities: Fire burns its own energy for damage; Water heals,
+//!   stuns and strips energy; Grass poisons and heals; Lightning is fragile,
+//!   stuns and scales with energy; Earth is tanky with finishers; Neutral
+//!   fits anywhere.
 //!
-//! The market pool for each battle contains 2 copies of every creature and
-//! trainer and 3 of every energy ([`rules::run::market_pool`]).
+//! Cards are defined with the `card_ids!`, `creature!`, `trainer!` and `atk!`
+//! macros in `card.rs`; adding a card is one line in the id list plus its
+//! `static`.
 //!
 //! ## Architecture
 //!
@@ -205,21 +303,26 @@
 //! src/
 //!   rules/        Pure game logic, no Bevy. Unit tested.
 //!     element.rs    Elements and cost payment.
-//!     card.rs       Static card database (CardId -> &'static CardDef).
+//!     card.rs       Static card database (CardId -> &'static CardDef), save keys.
 //!     battle.rs     BattleState: zones, Action validation/resolution, Events.
+//!     deck.rs       Deck rules, prebuilt decks, save-file text format.
 //!     ai.rs         Greedy one-action-at-a-time opponent, balance reports.
-//!     run.rs        Encounters, starter deck, market pool, RunState.
+//!     run.rs        Gauntlet encounters and RunState.
+//!   save.rs       Platform storage (file on native, localStorage on web).
 //!   game/         Bevy presentation of the card table.
-//!     mod.rs        Plugin, RunPhase sub-state, Run resource, camera.
+//!     mod.rs        Plugin, RunPhase sub-state, Run resource, camera, TableSet.
+//!     library.rs    DeckLibrary resource (saved decks), DeckRef.
+//!     shelf.rs      Paged shelf of deck boxes (deck picker, builder list).
+//!     gauntlet.rs   Deck picker, opponent preview, victory and defeat screens.
+//!     builder.rs    Deck builder screen (Screen::Decks): shelf and editor.
 //!     backdrop.rs   Turn-reactive table background.
 //!     board.rs      Battle resource; input -> Action; AI pacing; event juice.
 //!     layout.rs     BattleState -> CardTarget for every card; drop mapping.
 //!     anim.rs       Springs, flips, juice, shadows, popups.
-//!     card_view.rs  Spawning card visuals (face, back, procedural art).
+//!     card_view.rs  Spawning card visuals (face, back, procedural art, badges).
 //!     input.rs      Pointer hover/drag/click on cards.
 //!     buttons.rs    In-world buttons.
 //!     hud.rs        Stats, resolve pips, attack/end-turn buttons, log, hints.
-//!     reward.rs     Reward draft, victory and defeat screens.
 //!     shapes.rs     Procedural textures (rounded rect, circle, shadow, glow).
 //!     style.rs      Palette, sizes, text helpers.
 //!   screens/ menus/ theme/ audio.rs asset_tracking.rs dev_tools.rs
@@ -242,32 +345,39 @@
 //! The presentation never mirrors game state into components. Every frame,
 //! layout reads the `BattleState` and computes where each `CardUid` should be.
 //! Cards then animate there, so any rules change automatically produces the
-//! right motion (draws, plays, KOs, reshuffles, purchases). Events are used
-//! only for extra feedback: lunges, shakes, popups and sounds.
+//! right motion (draws, plays, KOs, searches, shuffles). Events are used only
+//! for extra feedback: lunges, shakes, popups and sounds.
 //!
 //! ### State machine
 //!
-//! `Screen::Gameplay` (template) hosts a `RunPhase` sub-state: `Battle`,
-//! `Reward`, `Victory`, `Defeat`. Entering `Gameplay` creates a fresh `Run`
-//! (random seed). Entering `Battle` builds a `BattleState` for the current
-//! floor and spawns one entity per card. Entities are scoped with
-//! `DespawnOnExit`.
+//! `Screen` (template, plus `Decks`): `Splash -> Title -> (Loading) ->
+//! Gameplay | Decks`. The loading screen continues to `AfterLoading` if set
+//! (the deck builder), otherwise gameplay.
+//!
+//! `Screen::Gameplay` hosts a `RunPhase` sub-state: `ChooseDeck -> Interlude
+//! -> Battle -> (Interlude -> Battle)* -> Victory | Defeat`. Choosing a deck
+//! inserts the `Run` resource. Entering `Battle` builds a `BattleState` for
+//! the current floor and spawns one entity per card. `Screen::Decks` hosts a
+//! `BuilderPhase` sub-state: `Shelf | Edit`. Entities are scoped with
+//! `DespawnOnExit`. The `DeckLibrary` resource is loaded at startup and
+//! written whenever the player saves or deletes.
 //!
 //! ### System ordering
 //!
 //! Inside `AppSystems::Update`, the table runs a chained `TableSet`:
 //! `Input` (buttons, then card picking) -> `Logic` (input to actions, AI,
-//! phase transitions) -> `Layout` (write targets) -> `Animate` (springs, depth
-//! refresh, flips, shadows, popups) -> `Visuals` (feedback from events, HUD
-//! text, damage badges). Everything is in `PausableSystems`.
+//! phase transitions, deck editing) -> `Layout` (write targets) -> `Animate`
+//! (springs, depth refresh, flips, shadows, popups) -> `Visuals` (feedback
+//! from events, HUD text, badges). It runs during `Screen::Gameplay` and
+//! `Screen::Decks`, inside `PausableSystems`.
 //!
 //! ## Presentation and animation (Balatro layer)
 //!
 //! All coordinates are in a fixed 1280x720 design space; the camera uses
 //! `ScalingMode::AutoMin` so the table scales to any window. The table, cards,
-//! HUD and buttons all live in world space (no Bevy UI during battle) so they
-//! share one coordinate system and one pointer path. The template's Bevy UI is
-//! still used for menus.
+//! HUD, buttons, deck picker and deck builder all live in world space (no
+//! Bevy UI) so they share one coordinate system and one pointer path. The
+//! template's Bevy UI is still used for the title and pause menus.
 //!
 //! ### Motion model
 //!
@@ -285,22 +395,28 @@
 //! ### Juice
 //!
 //! - `juice_up`: scale-velocity impulse plus a random rotational kick, used on
-//!   hover, play, attach, buy, evolve (bigger) and KO (biggest).
+//!   hover, play, attach, search, evolve (bigger), adding a card to a deck,
+//!   and KO (biggest).
 //! - **Lunge**: attacks add a velocity impulse toward the defender; the spring
 //!   pulls the card back.
-//! - **Shake**: decaying random offset on damage (scaled by damage) and KOs.
+//! - **Shake**: decaying random offset on damage (scaled by damage), status
+//!   conditions and KOs.
 //! - **Flip**: face-up/down changes squash the card's x-scale with
 //!   `|cos(pi*t)|` over 0.28 s, swapping face and back at the midpoint.
 //! - **Stagger**: cards arriving in a hand or discard pile together wait
-//!   0.02 + 0.07 * index seconds, so draws look dealt one by one.
-//! - **Idle sway**: hand cards gently bob and rotate; reward cards float.
+//!   0.02 + 0.07 * index seconds, so draws look dealt one by one. Deck boxes
+//!   and collection pages deal in the same way.
+//! - **Idle sway**: hand cards gently bob and rotate; deck boxes, collection
+//!   cards and the opponent preview float.
 //! - **Hover**: hand cards lift, grow 1.22x and tilt toward the cursor; other
 //!   cards zoom to readable size (clamped on screen). Shadows grow and offset
 //!   with lift.
 //! - **Drop targets** pulse while a card that could legally go there is
-//!   dragged (or while you must promote).
-//! - **Popups**: damage ("-40 WEAK!"), heals, coins, attack names, turn
-//!   banners and rule-violation toasts rise, pop and fade.
+//!   dragged (including the opponent's bench for Taunting Horn), or while you
+//!   must promote.
+//! - **Popups**: damage ("-40 WEAK!"), heals, "Poisoned!"/"Stunned!", "Found
+//!   X", attack names, turn banners, the reason a battle ended and
+//!   rule-violation toasts rise, pop and fade.
 //! - Resolve pips shrink when lost; the last one throbs when low.
 //!
 //! ### Turn-reactive backdrop
@@ -311,16 +427,19 @@
 //! drifting and breathing briskly. On the AI's turn it fades to a dull slate,
 //! the glows slide up to the top edge and their motion slows to a crawl. The
 //! mood eases over about half a second (the glows visibly sweep across the
-//! table), and the start of your turn adds a brief flash. Outside battle the
-//! table stays bright, except on the defeat screen. The bright teal is kept
-//! dark enough that pale card bodies and HUD text keep strong contrast.
+//! table), and the start of your turn adds a brief flash. Outside battle
+//! (including the deck builder) the table stays bright, except on the defeat
+//! screen. The bright teal is kept dark enough that pale card bodies and HUD
+//! text keep strong contrast.
 //!
 //! ### Card visuals
 //!
 //! No art assets: `shapes.rs` generates a 9-sliced rounded rectangle, a circle,
-//! a soft shadow and a radial glow at startup. Creatures get a procedural critter portrait
-//! made of circles (varied per design, bigger with a crest when evolved).
-//! Energies show their element letter and trainers an effect glyph. Text is
+//! a soft shadow and a radial glow at startup. Creatures get a procedural
+//! critter portrait made of circles (varied per design, bigger per stage: a
+//! gold crest for stage 1, a three-point crown for stage 2). Energies show
+//! their element letter and trainers an effect glyph. Creatures in play show
+//! a red damage badge and a purple status badge (PSN, STUN). Text is
 //! rasterized at 2x and scaled by 0.5 so zoomed cards stay crisp. Local z
 //! offsets within a card stay inside 0..1, and every card's root z differs by
 //! at least 1 so cards never interleave.
@@ -342,66 +461,89 @@
 //! Cards are hit-tested against their *animated* transform (rotation and
 //! scale aware); the topmost by z wins, and buttons take precedence.
 //!
+//! In battle:
+//!
 //! - **Drag a hand card** onto: a creature (energy attaches, an evolution
-//!   evolves, targeted trainers target it), the bench row (basics), the market
-//!   (**pitch any card**), or anywhere on the board (untargeted trainers).
-//!   Illegal drops spring back with a toast explaining the rule.
+//!   evolves, targeted trainers target it), the bench row (basics), an
+//!   opponent's benched creature (Taunting Horn), or anywhere on the board
+//!   (untargeted trainers). Illegal drops spring back with a toast explaining
+//!   the rule.
 //! - **Click a hand card** for its obvious play (bench a basic, evolve or
 //!   attach to the active, play a trainer).
-//! - **Click a market card** to buy it.
 //! - **Drag a benched creature onto your active** to retreat, or to promote
 //!   after a KO (clicking a benched creature also promotes).
-//! - **Buttons**: one per attack of your active (shows effective damage after
-//!   weakness/resistance, `!` when hitting a weakness) and End Turn.
+//! - **Buttons**: one per attack of your active (shows final damage from
+//!   [`attack_preview`](rules::battle::BattleState::attack_preview), `!` when
+//!   hitting a weakness) and End Turn.
 //!
 //! A contextual hint line suggests the next sensible step.
+//!
+//! Elsewhere, deck boxes and collection cards are clicked, the deck list's
+//! rows are buttons, and the deck name is typed via `KeyboardInput` messages
+//! while renaming.
 //!
 //! ## AI
 //!
 //! [`rules::ai::choose_action`] picks one action at a time, so the
-//! presentation can pace it (0.3-1.4 s between actions, 1 s before its first).
-//! Priorities: promote the healthiest creature when forced; evolve (active
-//! first); bench basics; attach energy where it fills a missing pip (active
-//! preferred); play useful trainers; pitch leftovers while saving for the
-//! priciest market card that fits its deck's elements, then buy it; retreat a
-//! nearly-dead active; attack with the best effective damage; end turn.
+//! presentation can pace it (0.65-1.4 s between actions, 1 s before its
+//! first). Priorities: promote the healthiest creature when forced; evolve
+//! (active first); bench basics; attach energy where it fills a missing pip
+//! (active preferred); play trainers that help now (heal at 30+ damage, cure
+//! conditions, draw only while 6+ cards would remain in the deck, pull a
+//! weaker benched foe forward when it can attack, Battle Cry right before an
+//! attack); retreat a stunned or nearly dead active; attack, preferring the
+//! knockout with the mildest drawback, otherwise damage plus a rough value
+//! for side effects (discarding energy costs ~25 damage per energy, poison
+//! and stun are worth ~25); end turn.
 //!
 //! ## Balance and tooling
 //!
-//! Two ignored tests simulate games with the AI on both sides:
+//! Three ignored tests simulate games with the AI on both sides:
 //!
-//! - `cargo test balance_report -- --ignored --nocapture`: win rate of the
-//!   starter deck vs each encounter in isolation.
-//! - `cargo test run_report -- --ignored --nocapture`: whole runs with deck
-//!   growth, plus loss reasons.
+//! - `cargo test balance_report -- --ignored --nocapture`: win rate of each
+//!   prebuilt deck against each encounter, then prebuilt vs prebuilt.
+//! - `cargo test run_report -- --ignored --nocapture`: whole gauntlets per
+//!   prebuilt deck (no retries), with loss reasons.
+//! - `cargo test resolve_sweep -- --ignored --nocapture`: pooled win rate of
+//!   the prebuilt decks against each encounter at resolve 2-8, for tuning.
 //!
-//! Current full-run numbers for the greedy AI as the player (it never adapts
-//! its deck to the boss): beats Grove Keeper ~82%, Storm Tinkerer ~40%, Tide
-//! Warden ~8% of runs. Nearly all losses are by resolve. A human who drafts
-//! and buys toward the boss's weakness should do considerably better. Tuning
-//! knobs: encounter resolve, encounter decks, starter energy density,
-//! knockout values, market pool and costs.
+//! Current numbers for the greedy AI as the player, pooled over the prebuilt
+//! decks: it beats Grove Keeper ~77% of the time, Cinder Duelist ~67%, Storm
+//! Tinkerer ~52%, Quarry Baron ~52% and the Tempest Queen ~53%, with wide
+//! per-deck spread from type matchups (6% to 99%). Whole gauntlets without
+//! retries are cleared 0-9% of the time; the game offers retries and a human
+//! plays far better than the greedy AI. Games last about 12 turns (6 each).
+//! About 76% end by resolve, 23% because a player ran out of creatures, and
+//! 1-2% by decking out. Wild Pack is the weakest prebuilt deck.
 //!
-//! An `ai_mirror_matches_terminate` test plays AI-vs-AI battles for every
-//! encounter and seed set to ensure the rules never deadlock (it caught an
-//! infinite draw loop that motivated the played area).
+//! Resolve is a weak difficulty knob, because many games end by bench-out
+//! first; deck contents matter far more. Tuning knobs: encounter decks and
+//! resolve, opening hand size, knockout values, weakness multiplier, card
+//! stats.
+//!
+//! `ai_battles_terminate` plays every prebuilt deck against every encounter
+//! to check that the rules never deadlock and the AI never picks an illegal
+//! action. Prebuilt and encounter decks are tested to be legal and to include
+//! what their evolutions evolve from.
 //!
 //! ## Known gaps and roadmap
 //!
-//! - Live pointer interaction (drag, hover) is unit tested but has only been
-//!   eyeballed via autoplay; it needs hands-on playtesting.
-//! - No special conditions (burn, poison, sleep), abilities, tools, stadiums
-//!   or stage 2 evolutions yet.
-//! - No card removal (StS "smith/remove") and no branching map, shops or
-//!   events between battles.
-//! - Opponents always use fixed decks; the human always goes first.
-//! - Only one starter (Fire). Multiple starters would make the boss matchup a
-//!   choice rather than a fixed lesson.
+//! - **Collection and packs**: every card is unlimited for now. Next steps
+//!   are a per-player collection (owned counts limiting deck building), card
+//!   rarities, pack opening, and trading/sharing (deck codes from the text
+//!   format would be an easy first step).
+//! - Searches take the first match; a card picker would let players choose.
+//! - Live pointer interaction (drag, hover, clicking in the deck builder,
+//!   typing names) is unit tested where possible but needs hands-on
+//!   playtesting.
+//! - No abilities, tools, stadiums or special energy yet.
+//! - Opponents use fixed decks; the gauntlet is a fixed ladder; your deck is
+//!   locked for the whole gauntlet.
+//! - The bench is 3 slots; with stage 2 lines that's tight. Revisit with the
+//!   table layout.
 //! - Card text is small at 1280x720; hover zoom compensates. A real font and
 //!   card art would help.
 //! - Sound reuses the template's button sounds; music is the template track.
-//! - `Retain` (keep a card through cleanup) is a natural keyword to add,
-//!   given the discard-hand cleanup.
 
 mod asset_tracking;
 mod audio;

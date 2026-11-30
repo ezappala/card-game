@@ -1,6 +1,6 @@
 # Card Game
 
-A trading-card deckbuilder built with [Bevy](https://bevyengine.org/).
+A trading card game built with [Bevy](https://bevyengine.org/). Build 30-card decks from the full card pool (or pick a prebuilt one) and take them through a gauntlet of opponents ending in a boss.
 
 ## Requirements
 
@@ -30,12 +30,15 @@ This makes a development build with fast incremental compiles and asset hot-relo
 
 ## Controls
 
-- **Mouse**: drag cards from your hand onto creatures, the bench or the market. Click market cards to buy them, and click the buttons to attack or end your turn.
-- **P** or **Esc**: pause.
+- **Mouse**: drag cards from your hand onto creatures or the bench (or onto an opponent's benched creature for Taunting Horn). Click a card for its obvious play, and click the buttons to attack or end your turn.
+- **Deck Builder**: click collection cards to add them, click rows in the deck list to remove them, and use Rename/Save/Back/Delete. Type the name, then press Enter.
+- **P** or **Esc**: pause (during gameplay).
+
+Saved decks live in `~/.local/share/card-game/decks.txt` on Linux (`~/Library/Application Support/card-game/` on macOS, `%APPDATA%\card-game\` on Windows, browser local storage on the web). Set `CARD_GAME_DATA_DIR` to use another directory.
 
 ## Dev shortcuts
 
 These only work in development builds:
 
-- `CARD_GAME_SKIP_TITLE=1 cargo run`: skip the title screen and start a run immediately.
-- `CARD_GAME_AUTOPLAY=1 cargo run`: let the AI play your side too, including reward picks.
+- `CARD_GAME_SKIP_TITLE=1 cargo run`: skip the title screen and go straight to the deck picker. Use `=decks` for the deck builder, or `=edit` for its editor.
+- `CARD_GAME_AUTOPLAY=1 cargo run`: let the AI pick a prebuilt deck and play your side too.

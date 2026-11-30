@@ -4,7 +4,7 @@ Guidance for coding agents working on this repository.
 
 ## What this is
 
-A Bevy 0.20 card game. It combines Pokemon TCG-style battles, Dominion-style in-battle deckbuilding and a Slay the Spire-style run, with Balatro-style card animation. It started from the `bevy_new_2d` template.
+A Bevy 0.20 trading card game. Pokemon TCG-style battles with player-built 30-card decks, a deck builder with saved decks, prebuilt decks, and a gauntlet of AI opponents ending in a boss, with Balatro-style card animation. Every player owns every card for now; packs, collections and trading are planned. It started from the `bevy_new_2d` template.
 
 **The design document is the crate-level `//!` doc comment at the top of `src/lib.rs`.** It is the single source of truth for rules, run structure, architecture, animation and balance. Read it before making non-trivial changes. Update it in the same change whenever you alter any of those areas. Exact card stats belong in `src/rules/card.rs`; the doc records intent and structure.
 
@@ -25,23 +25,30 @@ RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo check --config 'profile.web.
 Balance reports are ignored tests that play AI-vs-AI games:
 
 ```sh
-cargo test balance_report -- --ignored --nocapture   # starter vs each encounter
-cargo test run_report -- --ignored --nocapture       # whole runs, with loss reasons
+cargo test balance_report -- --ignored --nocapture   # prebuilt decks vs encounters and each other
+cargo test run_report -- --ignored --nocapture       # whole gauntlets, with loss reasons
+cargo test resolve_sweep -- --ignored --nocapture    # encounter difficulty vs resolve
 ```
 
-After changing cards, encounters, the starter deck or the AI, rerun them and update the numbers in the `lib.rs` doc.
+After changing cards, encounters, prebuilt decks or the AI, rerun them and update the numbers in the `lib.rs` doc.
 
 ## Layout
 
 ```text
 src/rules/   Pure game logic. No Bevy imports. Unit tested.
   element.rs   Elements, cost payment (can_pay / missing).
-  card.rs      CardId enum -> &'static CardDef.
+  card.rs      CardId enum -> &'static CardDef (card_ids!/creature!/trainer!/atk! macros), save keys.
   battle.rs    BattleState, Action, Event, validation and resolution.
+  deck.rs      Deck rules (30 cards, 3 copies), prebuilt decks, save-file text format.
   ai.rs        Greedy opponent plus balance reports.
-  run.rs       Encounters, starter deck, market pool, RunState.
-src/game/    Bevy presentation of the card table.
+  run.rs       Gauntlet encounters, RunState.
+src/save.rs  Platform storage: data-dir file on native, localStorage on web.
+src/game/    Bevy presentation of the card table, deck picker and deck builder.
   mod.rs       Plugin, RunPhase sub-state, Run resource, camera, TableSet ordering.
+  library.rs   DeckLibrary resource (saved decks), DeckRef.
+  shelf.rs     Paged shelf of deck boxes, shared by the deck picker and builder.
+  gauntlet.rs  Deck picker, opponent preview, victory/defeat screens.
+  builder.rs   Deck builder (Screen::Decks): shelf and editor views.
   board.rs     Battle resource; input -> Action; AI pacing; events -> juice.
   layout.rs    BattleState -> CardTarget per card; drop/click -> Action mapping.
   anim.rs      Springs, flips, juice, shadows, popups, depth-sort workaround.
@@ -50,7 +57,6 @@ src/game/    Bevy presentation of the card table.
   input.rs     Pointer hover/drag/click hit-testing.
   buttons.rs   In-world buttons.
   hud.rs       Stats, resolve pips, attack/end-turn buttons, log, hints.
-  reward.rs    Reward draft, victory and defeat screens.
   shapes.rs    Procedural textures (rounded rect, circle, shadow, glow).
   style.rs     Palette, sizes, text helpers.
 src/screens, src/menus, src/theme, audio.rs, asset_tracking.rs, dev_tools.rs
@@ -65,8 +71,9 @@ src/screens, src/menus, src/theme, audio.rs, asset_tracking.rs, dev_tools.rs
 - **Every physical card has a stable `CardUid` for the whole battle**, mapped to exactly one entity in `Battle::entities`.
 - **Z conventions:** local z offsets inside a card stay in `0.0..1.0`, and card root z values differ by at least 1. Zone z bases are in `layout.rs`. Hover is 850, drag 900, HUD 940-950, popups 980. The camera clips at ±1000.
 - **Everything in battle is in world space** in a fixed 1280x720 design space (`style::DESIGN_SIZE`, camera `ScalingMode::AutoMin`). Battle doesn't use Bevy UI; menus do.
-- **System order:** `TableSet` chains `Input -> Logic -> Layout -> Animate -> Visuals` inside `AppSystems::Update`, gated by `PausableSystems` and `Screen::Gameplay`.
-- **Dev-only behavior** goes behind `#[cfg(feature = "dev")]` (see `dev_tools.rs`: `CARD_GAME_SKIP_TITLE`, `CARD_GAME_AUTOPLAY`).
+- **System order:** `TableSet` chains `Input -> Logic -> Layout -> Animate -> Visuals` inside `AppSystems::Update`, gated by `PausableSystems` and `Screen::Gameplay` or `Screen::Decks`.
+- **Dev-only behavior** goes behind `#[cfg(feature = "dev")]` (see `dev_tools.rs`: `CARD_GAME_SKIP_TITLE=1|decks|edit`, `CARD_GAME_AUTOPLAY`).
+- **Saved decks** are identified by `CardId::key()` (the card's name, lowercased, alphanumerics only). Renaming a card drops it from players' saved decks.
 
 ## Bevy 0.20 notes
 
@@ -84,16 +91,15 @@ src/screens, src/menus, src/theme, audio.rs, asset_tracking.rs, dev_tools.rs
 ## Adding content
 
 **A new card:**
-1. Add a `CardId` variant.
-2. Add it to `CardId::ALL` and bump the array length.
-3. Add a `static` `CardDef` and its arm in `CardId::def()`.
-4. If it introduces a new effect, add the effect variant and handle it in `battle.rs` (validation and resolution), `ai.rs` (`useful_trainer` and friends), `card_view.rs` (glyph or short text) and `board.rs` (feedback).
+1. Add a `Variant => STATIC_NAME` line to the `card_ids!` list in `card.rs` (this generates `CardId`, `CardId::ALL` and `CardId::def()`).
+2. Define the `static` with the `creature!`, `trainer!` and `atk!` macros (or a plain `CardDef` for energy).
+3. If it introduces a new effect, add the effect variant (with `describe`/`short` text) and handle it in `battle.rs` (validation and resolution; damage modifiers go in `attack_preview`), `ai.rs` (`useful_trainer`, `side_effect_value`), `card_view.rs` (trainer glyph) and `board.rs` (feedback).
 
-Existing tests check that evolution lines and energy lookups are consistent.
+Existing tests check that evolution lines, energy lookups and save keys are consistent. Card names must stay unique, because save keys come from names.
 
-**A new encounter:** edit `ENCOUNTERS` in `run.rs`. Every deck needs at least one basic creature, which a test enforces.
+**A new encounter or prebuilt deck:** edit `ENCOUNTERS` in `run.rs` or `PREBUILT` in `deck.rs`. Decks are `(count, CardId)` lists. Tests enforce that each is a legal 30-card deck and contains what its evolutions evolve from.
 
-**Rule changes:** watch for loops. `ai_mirror_matches_terminate` plays AI-vs-AI battles to catch deadlocks. It already found one: a draw trainer reshuffling and redrawing itself. That is why trainers and pitched cards sit in `PlayerState::played` until cleanup.
+**Rule changes:** watch for loops. `ai_battles_terminate` plays every prebuilt deck against every encounter to catch deadlocks and illegal AI actions. Test fixtures need enough cards: players draw 7 and then 1 per turn, and an empty deck at draw time loses.
 
 ## Verifying visually
 
