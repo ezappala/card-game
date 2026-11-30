@@ -1277,16 +1277,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f"
 
 [[package]]
-name = "bevy_new_2d"
-version = "0.1.0"
-dependencies = [
- "bevy",
- "getrandom 0.3.4",
- "rand 0.9.5",
- "tracing",
-]
-
-[[package]]
 name = "bevy_pbr"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2105,6 +2095,16 @@ dependencies = [
  "rustix 0.38.44",
  "wayland-backend",
  "wayland-client",
+]
+
+[[package]]
+name = "card-game"
+version = "0.1.0"
+dependencies = [
+ "bevy",
+ "getrandom 0.3.4",
+ "rand 0.9.5",
+ "tracing",
 ]
 
 [[package]]

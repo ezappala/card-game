@@ -35,15 +35,12 @@ fn spawn_credits_menu() -> impl Scene {
 }
 
 fn created_by() -> impl Scene {
-    grid(vec![
-        ["Joe Shmoe", "Implemented alligator wrestling AI"],
-        ["Jane Doe", "Made the music for the alien invasion"],
-    ])
+    grid(vec![["Eloise Zappala", "Design and programming"]])
 }
 
 fn assets() -> impl Scene {
     grid(vec![
-        ["Ducky sprite", "CC0 by Caz Creates Games"],
+        ["Card art", "Procedurally generated in code"],
         ["Button SFX", "CC0 by Jaszunio15"],
         ["Music", "CC BY 3.0 by Kevin MacLeod"],
         [
